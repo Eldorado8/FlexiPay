@@ -1,0 +1,456 @@
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+import csv
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
+from flexipay_kivy.csv_import import CSV_TEMPLATE_HEADERS, CsvImportError, parse_csv
+from flexipay_kivy.sms_pop import (
+    SmsPopConfig,
+    SmsPopConfigurationError,
+    SmsPopError,
+    format_phone_number_for_display,
+    load_sms_pop_config,
+    normalize_zimbabwe_number,
+    render_receipt,
+    send_message,
+)
+from flexipay_kivy.storage import (
+    AuthenticationError,
+    FlexiStore,
+    InvalidCredentials,
+    NotAuthenticatedError,
+    UsernameTaken,
+)
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.store = FlexiStore(Path(self.tempdir.name) / "test.sqlite3")
+        self.store.create_user("testuser", "test-password-123")
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def test_records_payment_and_starts_pending_without_consent(self):
+        payment_id = self.store.record_payment(
+            {
+                "client_name": "Amina Client",
+                "phone_number": "+263771234567",
+                "account_number": "",
+                "amount_paid": "1000.00",
+                "currency": "USD",
+                "payment_date": "2026-12-11",
+                "transaction_reference": "TX-10",
+                "payment_method": "",
+                "sms_consent": False,
+                "additional_fields": {},
+            }
+        )
+        payment = self.store.get_payment(payment_id)
+        self.assertEqual(payment["sms_status"], "pending")
+        self.assertFalse(payment["sms_consent"])
+        self.assertFalse(self.store.claim_sms(payment_id))
+
+    def test_resend_failure_preserves_sent_receipt(self):
+        payment_id = self.store.record_payment(
+            {
+                "client_name": "Amina Client",
+                "phone_number": "+263771234567",
+                "account_number": "",
+                "amount_paid": "1000.00",
+                "currency": "",
+                "payment_date": "2026-12-11",
+                "transaction_reference": "",
+                "payment_method": "",
+                "sms_consent": True,
+                "additional_fields": {},
+            }
+        )
+        self.assertTrue(self.store.claim_sms(payment_id))
+        self.store.complete_sms(payment_id, "First receipt", "message-1")
+        self.assertTrue(self.store.claim_sms(payment_id, resend=True))
+        self.store.fail_sms(payment_id, "Provider rejected request", resend=True)
+        payment = self.store.get_payment(payment_id)
+        self.assertEqual(payment["sms_status"], "sent")
+        self.assertEqual(payment["provider_message_id"], "message-1")
+        self.assertEqual(payment["last_sms_error"], "Provider rejected request")
+
+    def test_password_is_hashed_and_login_is_required_for_records(self):
+        with self.store.connect() as connection:
+            user = connection.execute(
+                "SELECT password_salt, password_hash FROM app_users WHERE username = ?",
+                ("testuser",),
+            ).fetchone()
+        self.assertNotEqual(user["password_hash"], b"test-password-123")
+        self.assertNotEqual(user["password_salt"], user["password_hash"])
+
+        self.store.logout()
+        with self.assertRaises(NotAuthenticatedError):
+            self.store.counts()
+        with self.assertRaises(InvalidCredentials):
+            self.store.authenticate("testuser", "wrong-password")
+        authenticated = self.store.authenticate("TESTUSER", "test-password-123")
+        self.assertEqual(authenticated["username"], "testuser")
+        self.assertEqual(self.store.counts()["payments"], 0)
+
+    def test_payment_records_are_isolated_between_users(self):
+        first_record = {
+            "client_name": "First account client",
+            "phone_number": "+263771234567",
+            "account_number": "SAME-ACCOUNT",
+            "amount_paid": "100.00",
+            "currency": "USD",
+            "payment_date": "2026-12-11",
+            "transaction_reference": "FIRST",
+            "payment_method": "",
+            "sms_consent": False,
+            "additional_fields": {},
+        }
+        first_payment_id = self.store.record_payment(first_record)
+
+        self.store.logout()
+        self.store.create_user("seconduser", "second-password-123")
+        self.assertEqual(self.store.counts(), {
+            "clients": 0,
+            "payments": 0,
+            "pending": 0,
+        })
+        second_record = {
+            **first_record,
+            "client_name": "Second account client",
+            "transaction_reference": "SECOND",
+        }
+        self.store.record_payment(second_record)
+        self.assertEqual(self.store.counts()["payments"], 1)
+        self.assertIsNone(self.store.get_payment(first_payment_id))
+
+        self.store.logout()
+        self.store.authenticate("testuser", "test-password-123")
+        visible = self.store.list_payments()
+        self.assertEqual([item["transaction_reference"] for item in visible], ["FIRST"])
+
+    def test_first_signup_claims_legacy_records(self):
+        database_path = Path(self.tempdir.name) / "legacy.sqlite3"
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.executescript(
+                """
+                CREATE TABLE clients (
+                    id INTEGER PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    phone_number TEXT NOT NULL,
+                    account_number TEXT NOT NULL DEFAULT '',
+                    sms_consent INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX unique_nonempty_account
+                    ON clients(account_number) WHERE account_number <> '';
+                CREATE TABLE payments (
+                    id INTEGER PRIMARY KEY,
+                    client_id INTEGER NOT NULL REFERENCES clients(id),
+                    amount_paid TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT '',
+                    payment_date TEXT NOT NULL,
+                    transaction_reference TEXT NOT NULL DEFAULT '',
+                    payment_method TEXT NOT NULL DEFAULT '',
+                    additional_fields TEXT NOT NULL DEFAULT '{}',
+                    sms_status TEXT NOT NULL DEFAULT 'pending',
+                    sms_message TEXT NOT NULL DEFAULT '',
+                    provider_message_id TEXT NOT NULL DEFAULT '',
+                    last_sms_error TEXT NOT NULL DEFAULT '',
+                    sms_sent_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO clients
+                    (id, full_name, phone_number, account_number, created_at)
+                VALUES (1, 'Legacy client', '+263771234567', 'OLD-1', '2026-12-10');
+                INSERT INTO payments
+                    (id, client_id, amount_paid, currency, payment_date, created_at)
+                VALUES (1, 1, '25.00', 'USD', '2026-12-10', '2026-12-10');
+                """
+            )
+        finally:
+            connection.close()
+
+        migrated_store = FlexiStore(database_path)
+        migrated_store.create_user("legacyuser", "legacy-password-123")
+        self.assertEqual(migrated_store.counts()["payments"], 1)
+        self.assertEqual(
+            migrated_store.list_payments()[0]["full_name"],
+            "Legacy client",
+        )
+
+    def test_signup_validation_and_duplicate_username(self):
+        with self.assertRaises(AuthenticationError):
+            self.store.create_user("ab", "test-password-123")
+        with self.assertRaises(AuthenticationError):
+            self.store.create_user("another", "short")
+        with self.assertRaises(UsernameTaken):
+            self.store.create_user("TESTUSER", "another-password-123")
+
+    def test_remembered_session_restores_account_and_expires(self):
+        token = "opaque-test-session-token"
+        expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+        self.store.remember_current_user(token, expiry)
+        self.store.logout()
+
+        restored = self.store.authenticate_remembered_session(token)
+        self.assertEqual(restored["username"], "testuser")
+        self.assertEqual(self.store.counts()["payments"], 0)
+
+        self.store.logout()
+        expired = self.store.authenticate_remembered_session(
+            token,
+            now=expiry + timedelta(seconds=1),
+        )
+        self.assertIsNone(expired)
+        self.assertFalse(self.store.is_authenticated)
+
+    def test_remembered_session_can_be_revoked(self):
+        token = "revoked-test-session-token"
+        self.store.remember_current_user(
+            token,
+            datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        self.store.revoke_remembered_session(token)
+        self.store.logout()
+        self.assertIsNone(self.store.authenticate_remembered_session(token))
+
+    def test_account_exports_exclude_other_accounts_and_credentials(self):
+        def add_payment(name, reference):
+            self.store.record_payment(
+                {
+                    "client_name": name,
+                    "phone_number": "+263771234567",
+                    "account_number": "",
+                    "amount_paid": "100.00",
+                    "currency": "USD",
+                    "payment_date": "2026-12-11",
+                    "transaction_reference": reference,
+                    "payment_method": "",
+                    "sms_consent": False,
+                    "additional_fields": {},
+                }
+            )
+
+        add_payment("Primary O'Neil", "FIRST")
+        self.store.logout()
+        self.store.create_user("seconduser", "second-password-123")
+        add_payment("Other account client", "SECOND")
+        self.store.logout()
+        self.store.authenticate("testuser", "test-password-123")
+
+        csv_path = Path(self.tempdir.name) / "account.csv"
+        sql_path = Path(self.tempdir.name) / "account.sql"
+        self.store.export_account_csv(csv_path)
+        self.store.export_account_sql(sql_path)
+
+        with csv_path.open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+        self.assertEqual([row["client_name"] for row in rows], ["Primary O'Neil"])
+
+        script = sql_path.read_text(encoding="utf-8")
+        self.assertIn("Primary O''Neil", script)
+        self.assertNotIn("Other account client", script)
+        self.assertNotIn("password_hash", script)
+
+        imported_path = Path(self.tempdir.name) / "imported.sqlitedb"
+        connection = sqlite3.connect(imported_path)
+        try:
+            connection.executescript(script)
+            exported = connection.execute(
+                "SELECT full_name FROM clients"
+            ).fetchall()
+        finally:
+            connection.close()
+        self.assertEqual(exported, [("Primary O'Neil",)])
+
+    def test_new_payment_records_are_always_usd(self):
+        payment_id = self.store.record_payment(
+            {
+                "client_name": "Currency client",
+                "phone_number": "+263771234567",
+                "account_number": "",
+                "amount_paid": "40.00",
+                "currency": "ZWL",
+                "payment_date": "2026-12-11",
+                "transaction_reference": "",
+                "payment_method": "",
+                "sms_consent": False,
+                "additional_fields": {},
+            }
+        )
+        self.assertEqual(self.store.get_payment(payment_id)["currency"], "USD")
+
+    def test_existing_non_usd_payment_currency_is_preserved(self):
+        payment_id = self.store.record_payment(
+            {
+                "client_name": "Historical client",
+                "phone_number": "+263771234567",
+                "account_number": "",
+                "amount_paid": "40.00",
+                "currency": "USD",
+                "payment_date": "2026-12-11",
+                "transaction_reference": "",
+                "payment_method": "",
+                "sms_consent": False,
+                "additional_fields": {},
+            }
+        )
+        with self.store.connect() as connection:
+            connection.execute(
+                "UPDATE payments SET currency = 'ZWL' WHERE id = ?",
+                (payment_id,),
+            )
+
+        self.store.initialize()
+
+        self.assertEqual(self.store.get_payment(payment_id)["currency"], "ZWL")
+
+
+class CsvImportTests(unittest.TestCase):
+    def test_csv_template_does_not_include_currency_column(self):
+        self.assertNotIn("currency", CSV_TEMPLATE_HEADERS)
+
+    def test_csv_rows_include_consent_and_extra_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "payments.csv"
+            path.write_text(
+                "name,phone_number,amount_paid,sms_consent,branch\n"
+                "Amina,+263771234567,25000,yes,Harare\n",
+                encoding="utf-8",
+            )
+            records = parse_csv(path)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["sms_consent"])
+        self.assertEqual(records[0]["additional_fields"], {"branch": "Harare"})
+        self.assertEqual(records[0]["currency"], "USD")
+
+    def test_invalid_csv_does_not_return_partial_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "payments.csv"
+            path.write_text(
+                "name,phone_number,amount_paid\n"
+                "Amina,+263771234567,25000\n"
+                "Missing phone,,3000\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(CsvImportError):
+                parse_csv(path)
+
+    def test_contact_number_column_is_imported_and_legacy_currency_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "payments.csv"
+            path.write_text(
+                "name,contact_number,amount_paid,currency\n"
+                "Amina,0771234567,250,ZWL\n",
+                encoding="utf-8",
+            )
+            records = parse_csv(path)
+        self.assertEqual(records[0]["phone_number"], "0771234567")
+        self.assertEqual(records[0]["currency"], "USD")
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_reads_api_values_from_local_env_without_printing_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text(
+                'SMSPOP_API_KEY="test-token"\nSMSPOP_SENDER_ID=FLEXIPAY\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ):
+                os.environ.pop("SMSPOP_API_KEY", None)
+                os.environ.pop("SMSPOP_SENDER_ID", None)
+                config = load_sms_pop_config(env_path)
+        self.assertEqual(config.api_key, "test-token")
+        self.assertEqual(config.sender_id, "FLEXIPAY")
+
+    def test_missing_sender_id_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text("SMSPOP_API_KEY=test-token\n", encoding="utf-8")
+            with patch.dict(os.environ):
+                os.environ.pop("SMSPOP_API_KEY", None)
+                os.environ.pop("SMSPOP_SENDER_ID", None)
+                with self.assertRaisesRegex(SmsPopConfigurationError, "SMSPOP_SENDER_ID"):
+                    load_sms_pop_config(env_path)
+
+
+class SmsPopTests(unittest.TestCase):
+    def test_zimbabwe_phone_formats_are_normalized(self):
+        self.assertEqual(normalize_zimbabwe_number("077 123 4567"), "263771234567")
+        self.assertEqual(normalize_zimbabwe_number("+263 78 123 4567"), "263781234567")
+
+    def test_phone_display_adds_zimbabwe_prefix_without_changing_other_countries(self):
+        self.assertEqual(
+            format_phone_number_for_display("077 123 4567"),
+            "+263771234567",
+        )
+        self.assertEqual(
+            format_phone_number_for_display("+263 78 123 4567"),
+            "+263781234567",
+        )
+        self.assertEqual(
+            format_phone_number_for_display("+256700123456"),
+            "+256700123456",
+        )
+
+    def test_non_zimbabwe_phone_is_rejected(self):
+        with self.assertRaisesRegex(SmsPopError, "Zimbabwe"):
+            normalize_zimbabwe_number("+256700123456")
+
+    @patch("flexipay_kivy.sms_pop.urlopen")
+    def test_sms_request_uses_bearer_auth_and_custom_message(self, urlopen_mock):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"success":true,"data":{"contacts":[{"message_id":456,"status":"sent"}]}}'
+        )
+        urlopen_mock.return_value = response
+        config = SmsPopConfig(api_key="private-test-token", sender_id="FLEXIPAY")
+
+        result = send_message(
+            config,
+            "0771234567",
+            "Your payment was received.",
+            "Flexi Pay test",
+        )
+
+        request = urlopen_mock.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer private-test-token")
+        self.assertEqual(
+            json.loads(request.data.decode("utf-8"))["manual_contacts"],
+            "263771234567",
+        )
+        self.assertEqual(result.message_id, "456")
+
+    def test_receipt_template_fills_payment_values(self):
+        payment = {
+            "full_name": "Amina",
+            "phone_number": "+263771234567",
+            "account_number": "A-1",
+            "amount_paid": "250.00",
+            "currency": "USD",
+            "payment_date": "2026-12-11",
+            "transaction_reference": "TX-10",
+            "payment_method": "Cash",
+            "additional_fields": {},
+        }
+        message = render_receipt(
+            payment,
+            "Hi $name, received $amount. Ref $transaction_reference.",
+        )
+        self.assertEqual(message, "Hi Amina, received USD 250.00. Ref TX-10.")
+
+        payment["currency"] = ""
+        self.assertEqual(render_receipt(payment, "$amount"), "USD 250.00")
+
+
+if __name__ == "__main__":
+    unittest.main()

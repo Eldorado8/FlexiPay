@@ -1,0 +1,4 @@
+Kivy[base]==2.3.2
+KivyMD==2.0.0
+Pillow>=11.0
+pystray>=0.19.5

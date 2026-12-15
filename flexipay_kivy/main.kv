@@ -1,0 +1,1087 @@
+#:import dp kivy.metrics.dp
+#:import Image kivy.uix.image.Image
+#:import Animation kivy.animation.Animation
+#:import Window kivy.core.window.Window
+#:set BACKGROUND (0.969, 0.973, 0.992, 1)
+#:set SURFACE_LOW (0.941, 0.945, 0.973, 1)
+#:set SURFACE (1, 1, 1, 1)
+#:set SURFACE_CONTAINER (0.910, 0.918, 0.957, 1)
+#:set OUTLINE (0.710, 0.718, 0.800, 1)
+#:set INK (0, 0, 0.400, 1)
+#:set MUTED (0.286, 0.286, 0.455, 1)
+#:set PRIMARY (0, 0, 0.400, 1)
+#:set ACCENT (1, 0.400, 0, 1)
+#:set SECONDARY_CONTAINER (1, 0.902, 0.800, 1)
+#:set ON_SECONDARY_CONTAINER (0, 0, 0.400, 1)
+#:set SUCCESS_CONTAINER (1, 0.925, 0.855, 1)
+#:set ON_SUCCESS_CONTAINER (0, 0, 0.400, 1)
+#:set ERROR_CONTAINER (1, 0.855, 0.839, 1)
+#:set ON_ERROR_CONTAINER (0.576, 0, 0.039, 1)
+#:set ISLAND (0.02, 0.02, 0.035, 1)
+#:set NAV_ACTIVE (1, 0.400, 0, 1)
+#:set NAV_ACTIVE_CLEAR (1, 0.400, 0, 0)
+#:set NAV_ICON (0.820, 0.820, 0.910, 1)
+#:set CLEAR (0, 0, 0, 0)
+
+# ---------- Global rules ----------
+<MDLabel>:
+    theme_font_size: "Custom"
+    font_size: "14sp"
+    halign: "left"
+    valign: "middle"
+    text_size: self.size
+
+<MDIcon>:
+    theme_font_size: "Custom"
+    font_size: "24sp"
+    text_size: None, None
+    halign: "center"
+    valign: "middle"
+
+<MDButtonText>:
+    text_size: None, None
+    halign: "center"
+    valign: "middle"
+
+# Icon exactly centred in whatever contains it
+<CenteredIcon>:
+    MDIcon:
+        icon: root.icon
+        adaptive_size: False
+        size_hint: None, None
+        size: root.icon_size, root.icon_size
+        font_size: root.icon_size
+        text_size: self.size
+        pos_hint: {"center_x": 0.5, "center_y": 0.5}
+        theme_icon_color: "Custom"
+        icon_color: root.icon_color
+
+# ---------- Island nav button: circle + centred icon + pop animation ----------
+<NavButton@ButtonBehavior+MDRelativeLayout>:
+    icon: ""
+    key: ""
+    active: False
+    bg: NAV_ACTIVE_CLEAR
+    icn: NAV_ICON
+    size_hint: None, None
+    size: dp(40), dp(40)
+    on_active:
+        Animation.cancel_all(self)
+        Animation.cancel_all(ico)
+        Animation(bg=NAV_ACTIVE if self.active else NAV_ACTIVE_CLEAR, icn=SURFACE if self.active else NAV_ICON, d=0.28, t="out_cubic").start(self)
+        (Animation(size=(dp(34), dp(34)), d=0.10, t="out_quad") + Animation(size=(dp(26), dp(26)), d=0.28, t="out_back")).start(ico)
+    on_press: Animation(size=(dp(22), dp(22)), d=0.08).start(ico)
+    on_release: app.select_navigation(self.key)
+
+    Widget:
+        id: disc
+        size_hint: None, None
+        size: dp(40), dp(40)
+        pos_hint: {"center_x": 0.5, "center_y": 0.5}
+        canvas:
+            Color:
+                rgba: root.bg or NAV_ACTIVE_CLEAR
+            Ellipse:
+                pos: self.pos
+                size: self.size
+
+    MDIcon:
+        id: ico
+        icon: root.icon
+        adaptive_size: False
+        size_hint: None, None
+        size: dp(26), dp(26)
+        font_size: self.width
+        text_size: self.size
+        pos_hint: {"center_x": 0.5, "center_y": 0.5}
+        theme_icon_color: "Custom"
+        icon_color: root.icn or NAV_ICON
+
+# ---------- Circular selection button with hover halo + animations ----------
+<RoundCheck@ButtonBehavior+MDRelativeLayout>:
+    active: False
+    hovered: False
+    halo: 0
+    fill: 0
+    size_hint: None, None
+    size: dp(40), dp(40)
+    on_kv_post:
+        self._hv = lambda w, p: setattr(self, "hovered", bool(self.get_root_window()) and self.collide_point(*self.to_widget(*p)))
+        Window.bind(mouse_pos=self._hv)
+    on_parent:
+        if self.parent is None and hasattr(self, "_hv"): Window.unbind(mouse_pos=self._hv)
+    on_hovered: Animation(halo=0.16 if self.hovered else 0, d=0.18, t="out_quad").start(self)
+    on_active: Animation(fill=1 if self.active else 0, d=0.24, t="out_back").start(self)
+    on_press: Animation(halo=0.30, d=0.08).start(self)
+    on_release:
+        self.active = not self.active
+        Animation(halo=0.16 if self.hovered else 0, d=0.22).start(self)
+
+    Widget:
+        id: face
+        size_hint: None, None
+        size: dp(40), dp(40)
+        pos_hint: {"center_x": 0.5, "center_y": 0.5}
+        canvas:
+            Color:
+                rgba: ACCENT[:3] + (root.halo or 0,)
+            Ellipse:
+                pos: self.center_x - dp(19), self.center_y - dp(19)
+                size: dp(38), dp(38)
+            Color:
+                rgba: PRIMARY if (root.active or root.hovered) else OUTLINE
+            Line:
+                circle: self.center_x, self.center_y, dp(10)
+                width: dp(1.6)
+            Color:
+                rgba: PRIMARY
+            Ellipse:
+                pos: self.center_x - dp(10) * max(root.fill or 0, 0), self.center_y - dp(10) * max(root.fill or 0, 0)
+                size: dp(20) * max(root.fill or 0, 0), dp(20) * max(root.fill or 0, 0)
+
+    MDIcon:
+        icon: "check"
+        adaptive_size: False
+        size_hint: None, None
+        size: dp(16), dp(16)
+        font_size: dp(16)
+        text_size: self.size
+        pos_hint: {"center_x": 0.5, "center_y": 0.5}
+        theme_icon_color: "Custom"
+        icon_color: SURFACE
+        opacity: min(max(root.fill or 0, 0), 1)
+
+# ---------- Reusable widgets ----------
+<StatCard@MDCard>:
+    title: ""
+    value: ""
+    icon: ""
+    style: "outlined"
+    theme_bg_color: "Custom"
+    md_bg_color: SURFACE_LOW
+    theme_line_color: "Custom"
+    line_color: OUTLINE
+    padding: dp(14), dp(8)
+    spacing: dp(4)
+    radius: [dp(16)]
+
+    MDBoxLayout:
+        orientation: "vertical"
+        spacing: dp(2)
+
+        MDLabel:
+            text: root.title
+            theme_text_color: "Secondary"
+            size_hint_y: None
+            height: dp(16)
+            font_size: "12sp"
+
+        MDLabel:
+            text: root.value
+            font_size: "22sp"
+            bold: True
+
+    MDCard:
+        style: "filled"
+        theme_bg_color: "Custom"
+        md_bg_color: SECONDARY_CONTAINER
+        size_hint: None, None
+        size: dp(44), dp(44)
+        padding: 0
+        radius: [dp(22)]
+        pos_hint: {"center_y": 0.5}
+
+        CenteredIcon:
+            icon: root.icon
+            icon_size: dp(26)
+            icon_color: ACCENT
+
+<FilterButton@MDButton>:
+    label: ""
+    value: ""
+    active: False
+    style: "tonal" if self.active else "text"
+    theme_bg_color: "Custom"
+    md_bg_color: SECONDARY_CONTAINER if self.active else CLEAR
+    on_release: app.set_status_filter(self.value)
+
+    MDButtonText:
+        text: root.label
+
+# ---------- Screen manager ----------
+<FlexiPayScreenManager>:
+    AuthScreen:
+        name: "auth"
+
+    FlexiPayRoot:
+        name: "dashboard"
+
+# ---------- Sign in ----------
+<AuthScreen>:
+    md_bg_color: BACKGROUND
+
+    MDBoxLayout:
+        orientation: "vertical"
+        padding: dp(20)
+
+        MDCard:
+            style: "outlined"
+            theme_bg_color: "Custom"
+            md_bg_color: SURFACE_LOW
+            theme_line_color: "Custom"
+            line_color: OUTLINE
+            orientation: "vertical"
+            size_hint: None, None
+            width: dp(440)
+            height: dp(670)
+            pos_hint: {"center_x": 0.5, "center_y": 0.5}
+            padding: dp(22), dp(22), dp(22), dp(18)
+            spacing: dp(14)
+            radius: [dp(20)]
+
+            Image:
+                source: app.logo_path
+                size_hint: None, None
+                size: dp(112), dp(84)
+                fit_mode: "contain"
+                mipmap: True
+                pos_hint: {"center_x": 0.5}
+
+            MDLabel:
+                text: "Create a local account" if root.auth_mode == "signup" else "Sign in to your payment desk"
+                theme_text_color: "Secondary"
+                font_size: "16sp"
+                size_hint_y: None
+                height: dp(30)
+                halign: "center"
+
+            MDTextField:
+                id: auth_username
+                mode: "outlined"
+                multiline: False
+                size_hint_y: None
+                height: dp(52)
+
+                MDTextFieldLeadingIcon:
+                    icon: "account-outline"
+
+                MDTextFieldHintText:
+                    text: "Username"
+
+            MDTextField:
+                id: auth_password
+                mode: "outlined"
+                multiline: False
+                password: True
+                size_hint_y: None
+                height: dp(52)
+                on_text_validate: if root.auth_mode == "login": app.submit_auth()
+
+                MDTextFieldLeadingIcon:
+                    icon: "lock-outline"
+
+                MDTextFieldHintText:
+                    text: "Password"
+
+            MDTextField:
+                id: auth_password_confirm
+                mode: "outlined"
+                multiline: False
+                password: True
+                size_hint_y: None
+                height: dp(52) if root.auth_mode == "signup" else 0
+                opacity: 1 if root.auth_mode == "signup" else 0
+                disabled: root.auth_mode != "signup"
+                on_text_validate: app.submit_auth()
+
+                MDTextFieldLeadingIcon:
+                    icon: "lock-check-outline"
+
+                MDTextFieldHintText:
+                    text: "Confirm password"
+
+            MDBoxLayout:
+                size_hint_y: None
+                height: dp(40) if root.auth_mode == "login" else 0
+                opacity: 1 if root.auth_mode == "login" else 0
+                disabled: root.auth_mode != "login"
+                spacing: dp(6)
+
+                RoundCheck:
+                    id: remember_me_checkbox
+                    pos_hint: {"center_y": 0.5}
+
+                MDLabel:
+                    text: "Remember me on this PC for 24 hours"
+                    font_size: "12sp"
+
+            MDLabel:
+                text: root.message
+                theme_text_color: "Custom"
+                text_color: root.message_color
+                size_hint_y: None
+                height: dp(38)
+                halign: "center"
+
+            MDButton:
+                style: "filled"
+                theme_bg_color: "Custom"
+                md_bg_color: PRIMARY
+                theme_width: "Custom"
+                size_hint_x: 1
+                size_hint_y: None
+                height: dp(46)
+                on_release: app.submit_auth()
+
+                MDButtonText:
+                    text: "Create account" if root.auth_mode == "signup" else "Sign in"
+                    theme_text_color: "Custom"
+                    text_color: SURFACE
+
+            MDButton:
+                style: "text"
+                theme_width: "Custom"
+                size_hint_x: 1
+                size_hint_y: None
+                height: dp(36)
+                opacity: 1 if root.has_users else 0
+                disabled: not root.has_users
+                on_release: app.toggle_auth_mode()
+
+                MDButtonText:
+                    text: "Already registered? Sign in" if root.auth_mode == "signup" else "Create an account"
+
+            MDLabel:
+                text: "Accounts and payment data stay on this device. Passwords are stored as salted hashes."
+                theme_text_color: "Secondary"
+                font_size: "12sp"
+                size_hint_y: None
+                height: dp(36)
+                halign: "center"
+
+# ---------- Dashboard ----------
+<FlexiPayRoot>:
+    md_bg_color: BACKGROUND
+    on_enter:
+        Animation.cancel_all(island)
+        island.width = dp(150)
+        island.opacity = 0
+        Animation(width=dp(284), opacity=1, d=0.6, t="out_back").start(island)
+
+    MDBoxLayout:
+        orientation: "vertical"
+        padding: dp(12)
+        spacing: dp(12)
+
+        # Top bar
+        MDCard:
+            style: "outlined"
+            theme_bg_color: "Custom"
+            md_bg_color: SURFACE_LOW
+            theme_line_color: "Custom"
+            line_color: OUTLINE
+            orientation: "horizontal"
+            size_hint_y: None
+            height: dp(74)
+            padding: dp(12), dp(6)
+            spacing: dp(10)
+            radius: [dp(16)]
+
+            MDBoxLayout:
+                size_hint_x: None
+                width: dp(205)
+                spacing: dp(8)
+
+                Image:
+                    source: app.logo_path
+                    size_hint: None, None
+                    size: dp(54), dp(48)
+                    pos_hint: {"center_y": 0.5}
+                    fit_mode: "contain"
+                    mipmap: True
+
+                MDBoxLayout:
+                    orientation: "vertical"
+                    spacing: dp(2)
+                    padding: 0, dp(14), 0, dp(14)
+
+                    MDLabel:
+                        text: "Flexi Pay"
+                        font_size: "16sp"
+                        bold: True
+
+                    MDLabel:
+                        text: root.current_username
+                        theme_text_color: "Secondary"
+                        font_size: "11sp"
+                        max_lines: 1
+                        shorten: True
+
+            # Dynamic-island nav
+            MDRelativeLayout:
+                MDCard:
+                    id: island
+                    style: "filled"
+                    theme_bg_color: "Custom"
+                    md_bg_color: ISLAND
+                    orientation: "horizontal"
+                    size_hint: None, None
+                    size: dp(284), dp(54)
+                    pos_hint: {"center_x": 0.5, "center_y": 0.5}
+                    radius: [dp(27)]
+                    padding: dp(18), dp(7)
+                    spacing: dp(10)
+
+                    NavButton:
+                        icon: "receipt-text-outline"
+                        key: "payments"
+                        active: root.nav_selection["payments"]
+
+                    NavButton:
+                        icon: "account-group-outline"
+                        key: "clients"
+                        active: root.nav_selection["clients"]
+
+                    NavButton:
+                        icon: "home-outline"
+                        key: "home"
+                        active: root.nav_selection["home"]
+
+                    NavButton:
+                        icon: "message-text-outline"
+                        key: "sms"
+                        active: root.nav_selection["sms"]
+
+                    NavButton:
+                        icon: "account-circle-outline"
+                        key: "account"
+                        active: root.nav_selection["account"]
+
+            MDBoxLayout:
+                size_hint_x: None
+                adaptive_width: True
+                spacing: dp(8)
+                padding: 0, dp(4), 0, dp(4)
+
+                MDButton:
+                    style: "outlined"
+                    on_release: app.show_sms_settings()
+
+                    MDButtonIcon:
+                        icon: "cog-outline"
+
+                    MDButtonText:
+                        text: "SMS settings"
+
+                MDButton:
+                    style: "text"
+                    on_release: app.logout()
+
+                    MDButtonIcon:
+                        icon: "logout"
+
+                    MDButtonText:
+                        text: "Sign out"
+
+        # Stats
+        MDBoxLayout:
+            size_hint_y: None
+            height: dp(68)
+            spacing: dp(12)
+
+            StatCard:
+                title: "Clients"
+                value: root.clients_count
+                icon: "account-group"
+
+            StatCard:
+                title: "Payment records"
+                value: root.payments_count
+                icon: "receipt-text"
+
+            StatCard:
+                title: "Receipts awaiting SMS"
+                value: root.pending_count
+                icon: "clock-outline"
+
+        # Main area
+        MDBoxLayout:
+            spacing: dp(12)
+
+            MDScrollView:
+                id: payment_form_scroll
+                size_hint_x: 0.30
+                do_scroll_x: False
+
+                MDCard:
+                    style: "outlined"
+                    theme_bg_color: "Custom"
+                    md_bg_color: SURFACE_LOW
+                    theme_line_color: "Custom"
+                    line_color: OUTLINE
+                    orientation: "vertical"
+                    size_hint_y: None
+                    height: self.minimum_height
+                    padding: dp(14), dp(14), dp(14), dp(18)
+                    spacing: dp(18)
+                    radius: [dp(16)]
+
+                    MDLabel:
+                        text: "Add a payment"
+                        font_size: "18sp"
+                        bold: True
+                        size_hint_y: None
+                        height: dp(28)
+
+                    MDCard:
+                        style: "filled"
+                        theme_bg_color: "Custom"
+                        md_bg_color: SECONDARY_CONTAINER
+                        size_hint_y: None
+                        height: dp(62)
+                        padding: dp(10)
+                        spacing: dp(8)
+                        radius: [dp(12)]
+
+                        CenteredIcon:
+                            size_hint: None, 1
+                            width: dp(26)
+                            icon: "information-outline"
+                            icon_size: dp(22)
+                            icon_color: ACCENT
+
+                        MDLabel:
+                            text: "Saving a payment does not send an SMS. Only send after the client has opted in."
+                            theme_text_color: "Custom"
+                            text_color: ON_SECONDARY_CONTAINER
+                            font_size: "11sp"
+
+                    MDTextField:
+                        id: client_name
+                        mode: "outlined"
+                        multiline: False
+                        size_hint_y: None
+                        height: dp(52)
+
+                        MDTextFieldLeadingIcon:
+                            icon: "account-outline"
+
+                        MDTextFieldHintText:
+                            text: "Client name"
+
+                    MDTextField:
+                        id: phone_number
+                        mode: "outlined"
+                        multiline: False
+                        size_hint_y: None
+                        height: dp(52)
+
+                        MDTextFieldLeadingIcon:
+                            icon: "phone-outline"
+
+                        MDTextFieldHintText:
+                            text: "Phone number"
+
+                    MDTextField:
+                        id: account_number
+                        mode: "outlined"
+                        multiline: False
+                        size_hint_y: None
+                        height: dp(52)
+
+                        MDTextFieldLeadingIcon:
+                            icon: "pound"
+
+                        MDTextFieldHintText:
+                            text: "Account / loan number"
+
+                    MDRelativeLayout:
+                        size_hint_y: None
+                        height: dp(52)
+
+                        MDTextField:
+                            id: amount_paid
+                            mode: "outlined"
+                            multiline: False
+                            size_hint: 1, 1
+
+                            MDTextFieldLeadingIcon:
+                                icon: "currency-usd"
+                                theme_icon_color: "Custom"
+                                icon_color_normal: SURFACE_LOW
+                                icon_color_focus: SURFACE_LOW
+
+                            MDTextFieldHintText:
+                                text: "Amount paid"
+
+                        MDLabel:
+                            text: "USD"
+                            size_hint: None, None
+                            size: dp(34), dp(24)
+                            pos_hint: {"x": 0.035, "center_y": 0.5}
+                            theme_text_color: "Custom"
+                            text_color: PRIMARY
+                            font_size: "11sp"
+                            bold: True
+                            halign: "center"
+                            disabled: True
+
+                    MDTextField:
+                        id: payment_date
+                        mode: "outlined"
+                        multiline: False
+                        size_hint_y: None
+                        height: dp(52)
+                        text: app.today
+
+                        MDTextFieldLeadingIcon:
+                            icon: "calendar-outline"
+
+                        MDTextFieldHintText:
+                            text: "Payment date (YYYY-MM-DD)"
+
+                    MDTextField:
+                        id: transaction_reference
+                        mode: "outlined"
+                        multiline: False
+                        size_hint_y: None
+                        height: dp(52)
+
+                        MDTextFieldHintText:
+                            text: "Transaction reference (optional)"
+
+                    MDTextField:
+                        id: payment_method
+                        mode: "outlined"
+                        multiline: False
+                        size_hint_y: None
+                        height: dp(52)
+
+                        MDTextFieldHintText:
+                            text: "Payment method (optional)"
+
+                    MDBoxLayout:
+                        size_hint_y: None
+                        height: dp(42)
+                        spacing: dp(6)
+
+                        RoundCheck:
+                            id: consent_checkbox
+                            pos_hint: {"center_y": 0.5}
+
+                        MDLabel:
+                            text: "Client consented to SMS"
+
+                    MDButton:
+                        style: "filled"
+                        theme_bg_color: "Custom"
+                        md_bg_color: PRIMARY
+                        theme_width: "Custom"
+                        size_hint_x: 1
+                        size_hint_y: None
+                        height: dp(44)
+                        on_release: app.add_payment()
+
+                        MDButtonIcon:
+                            icon: "content-save-outline"
+                            theme_icon_color: "Custom"
+                            icon_color: SURFACE
+
+                        MDButtonText:
+                            text: "Save payment"
+                            theme_text_color: "Custom"
+                            text_color: SURFACE
+
+                    MDLabel:
+                        text: root.form_error
+                        theme_text_color: "Custom"
+                        text_color: root.form_error_color
+                        size_hint_y: None
+                        height: dp(40)
+
+            # Payments panel
+            MDCard:
+                style: "outlined"
+                theme_bg_color: "Custom"
+                md_bg_color: SURFACE_LOW
+                theme_line_color: "Custom"
+                line_color: OUTLINE
+                orientation: "vertical"
+                size_hint_x: 0.70
+                padding: dp(12)
+                spacing: dp(8)
+                radius: [dp(16)]
+
+                MDBoxLayout:
+                    size_hint_y: None
+                    height: dp(58)
+                    spacing: dp(6)
+                    padding: 0, dp(6), 0, 0
+
+                    MDTextField:
+                        id: search_input
+                        mode: "outlined"
+                        multiline: False
+                        on_text: app.search_payments(self.text)
+
+                        MDTextFieldLeadingIcon:
+                            icon: "magnify"
+
+                        MDTextFieldHintText:
+                            text: "Search name, phone, account, reference"
+
+                    MDButton:
+                        style: "tonal"
+                        theme_bg_color: "Custom"
+                        md_bg_color: SECONDARY_CONTAINER
+                        pos_hint: {"center_y": 0.5}
+                        size_hint_x: None
+                        width: dp(120)
+                        on_release: app.show_csv_picker()
+
+                        MDButtonIcon:
+                            icon: "file-delimited-outline"
+
+                        MDButtonText:
+                            text: "Browse CSV"
+
+                    MDButton:
+                        style: "outlined"
+                        pos_hint: {"center_y": 0.5}
+                        size_hint_x: None
+                        width: dp(128)
+                        on_release: app.save_csv_template()
+
+                        MDButtonIcon:
+                            icon: "file-download-outline"
+
+                        MDButtonText:
+                            text: "CSV template"
+
+                    MDButton:
+                        style: "outlined"
+                        pos_hint: {"center_y": 0.5}
+                        size_hint_x: None
+                        width: dp(152)
+                        on_release: app.show_template_editor()
+
+                        MDButtonIcon:
+                            icon: "file-document-edit-outline"
+
+                        MDButtonText:
+                            text: "Receipt template"
+
+                MDBoxLayout:
+                    size_hint_y: None
+                    height: dp(38)
+                    spacing: dp(4)
+
+                    FilterButton:
+                        label: "All"
+                        value: ""
+                        active: root.status_filter == ""
+                        size_hint_x: None
+                        width: dp(56)
+
+                    FilterButton:
+                        label: "Pending"
+                        value: "pending"
+                        active: root.status_filter == "pending"
+                        size_hint_x: None
+                        width: dp(80)
+
+                    FilterButton:
+                        label: "Failed"
+                        value: "failed"
+                        active: root.status_filter == "failed"
+                        size_hint_x: None
+                        width: dp(70)
+
+                    FilterButton:
+                        label: "Sent"
+                        value: "sent"
+                        active: root.status_filter == "sent"
+                        size_hint_x: None
+                        width: dp(60)
+
+                    Widget:
+
+                    MDButton:
+                        style: "text"
+                        size_hint_x: None
+                        width: dp(96)
+                        on_release: app.select_page_payments()
+
+                        MDButtonText:
+                            text: "Select page"
+
+                    MDButton:
+                        style: "text"
+                        size_hint_x: None
+                        width: dp(60)
+                        disabled: root.selected_count == 0
+                        on_release: app.clear_selected_payments()
+
+                        MDButtonText:
+                            text: "Clear"
+
+                    MDButton:
+                        style: "outlined"
+                        size_hint_x: None
+                        width: dp(104)
+                        on_release: app.show_batch_history()
+
+                        MDButtonIcon:
+                            icon: "history"
+
+                        MDButtonText:
+                            text: "Batch log"
+
+                    MDButton:
+                        style: "filled"
+                        theme_bg_color: "Custom"
+                        md_bg_color: PRIMARY
+                        size_hint_x: None
+                        width: dp(132)
+                        on_release: app.open_batch_sms_dialog()
+
+                        MDButtonIcon:
+                            icon: "message-processing-outline"
+                            theme_icon_color: "Custom"
+                            icon_color: SURFACE
+
+                        MDButtonText:
+                            text: f"Send ({root.selected_count})" if root.selected_count > 0 else "Send batch"
+                            theme_text_color: "Custom"
+                            text_color: SURFACE
+
+                MDBoxLayout:
+                    size_hint_y: None
+                    height: dp(20)
+
+                    MDLabel:
+                        id: result_note
+                        text: root.result_note
+                        theme_text_color: "Secondary"
+                        font_size: "11sp"
+
+                MDLabel:
+                    id: empty_state
+                    text: "No payments found. Add one or import a CSV."
+                    theme_text_color: "Secondary"
+                    halign: "center"
+                    size_hint_y: None
+                    height: 0
+                    opacity: 0
+
+                MDScrollView:
+                    id: payments_scroll
+                    do_scroll_x: False
+                    scroll_type: ["bars", "content"]
+                    bar_width: dp(6)
+                    bar_color: ACCENT
+                    bar_inactive_color: OUTLINE
+
+                    MDGridLayout:
+                        id: payments_list
+                        cols: 1
+                        spacing: dp(4)
+                        padding: 0, 0, dp(4), dp(4)
+                        size_hint_y: None
+                        height: self.minimum_height
+
+                MDBoxLayout:
+                    size_hint_y: None
+                    height: dp(34)
+                    spacing: dp(4)
+
+                    MDLabel:
+                        text: root.page_note
+                        theme_text_color: "Secondary"
+
+                    MDButton:
+                        style: "text"
+                        on_release: app.change_page(-1)
+
+                        MDButtonIcon:
+                            icon: "chevron-left"
+
+                        MDButtonText:
+                            text: "Previous"
+
+                    MDButton:
+                        style: "text"
+                        on_release: app.change_page(1)
+
+                        MDButtonText:
+                            text: "Next"
+
+                        MDButtonIcon:
+                            icon: "chevron-right"
+
+# ---------- Payment row ----------
+<PaymentRow>:
+    style: "outlined"
+    theme_bg_color: "Custom"
+    md_bg_color: SURFACE
+    theme_line_color: "Custom"
+    line_color: PRIMARY if root.selected else OUTLINE
+    orientation: "vertical"
+    size_hint_y: None
+    height: dp(108) if root.payment.get("last_sms_error") else dp(92)
+    padding: dp(4)
+    spacing: dp(2)
+    radius: [dp(10)]
+
+    MDBoxLayout:
+        size_hint_y: None
+        height: dp(32)
+        spacing: dp(4)
+
+        RoundCheck:
+            size: dp(32), dp(32)
+            pos_hint: {"center_y": 0.5}
+            active: root.selected
+            on_release: if root.app_ref: root.app_ref.set_payment_selected(root.payment.get("id"), self.active)
+
+        MDLabel:
+            text: root.payment.get("full_name", "")
+            font_size: "14sp"
+            bold: True
+            max_lines: 1
+            shorten: True
+
+        MDLabel:
+            text: root.payment.get("sms_status", "").capitalize()
+            theme_text_color: "Custom"
+            text_color: ON_SUCCESS_CONTAINER if root.payment.get("sms_status") == "sent" else (ON_ERROR_CONTAINER if root.payment.get("sms_status") == "failed" else MUTED)
+            size_hint: None, None
+            width: dp(72)
+            height: dp(22)
+            pos_hint: {"center_y": 0.5}
+            font_size: "11sp"
+            max_lines: 1
+            halign: "center"
+            shorten: True
+
+        MDLabel:
+            text: root.payment.get("display_amount", "")
+            size_hint_x: None
+            width: dp(132)
+            font_size: "16sp"
+            bold: True
+            halign: "right"
+            max_lines: 1
+
+    MDBoxLayout:
+        size_hint_y: None
+        height: dp(18)
+        spacing: dp(8)
+
+        MDLabel:
+            text: root.payment.get("display_phone_number", root.payment.get("phone_number", ""))
+            theme_text_color: "Secondary"
+            font_size: "10sp"
+            size_hint_x: 0.30
+            max_lines: 1
+            shorten: True
+
+        MDLabel:
+            text: ("Acct: " + root.payment.get("account_number", "")) if root.payment.get("account_number") else ""
+            theme_text_color: "Secondary"
+            font_size: "10sp"
+            size_hint_x: 0.20
+            max_lines: 1
+            shorten: True
+
+        MDLabel:
+            text: ("Method: " + root.payment.get("payment_method", "")) if root.payment.get("payment_method") else ""
+            theme_text_color: "Secondary"
+            font_size: "10sp"
+            size_hint_x: 0.18
+            max_lines: 1
+            shorten: True
+
+        MDLabel:
+            text: root.payment.get("payment_date", "")
+            theme_text_color: "Secondary"
+            font_size: "10sp"
+            size_hint_x: 0.14
+            max_lines: 1
+            shorten: True
+
+        MDLabel:
+            text: ("Ref: " + root.payment.get("transaction_reference", "")) if root.payment.get("transaction_reference") else ""
+            theme_text_color: "Secondary"
+            font_size: "10sp"
+            size_hint_x: 0.18
+            max_lines: 1
+            shorten: True
+
+    MDCard:
+        style: "filled"
+        theme_bg_color: "Custom"
+        md_bg_color: ERROR_CONTAINER
+        size_hint_y: None
+        height: dp(16) if root.payment.get("last_sms_error") else 0
+        opacity: 1 if root.payment.get("last_sms_error") else 0
+        padding: dp(6), dp(1)
+        radius: [dp(6)]
+
+        MDLabel:
+            text: ("Last resend failed: " + root.payment.get("last_sms_error", "")) if root.payment.get("sms_status") == "sent" else root.payment.get("last_sms_error", "")
+            theme_text_color: "Custom"
+            text_color: ON_ERROR_CONTAINER
+            font_size: "9sp"
+            max_lines: 1
+            shorten: True
+
+    MDBoxLayout:
+        size_hint_y: None
+        height: dp(26)
+        spacing: dp(2)
+
+        MDLabel:
+            text: "SMS consent recorded" if root.payment.get("sms_consent") else "SMS consent not recorded"
+            theme_text_color: "Secondary"
+            font_size: "10sp"
+            max_lines: 1
+            shorten: True
+
+        MDButton:
+            style: "text"
+            size_hint_x: None
+            width: dp(84)
+            opacity: 1 if root.payment.get("additional_fields") else 0
+            disabled: not root.payment.get("additional_fields")
+            on_release: if root.app_ref: root.app_ref.show_extra_fields(root.payment)
+
+            MDButtonText:
+                text: "Extra (" + str(len(root.payment.get("additional_fields", {}))) + ")"
+                font_size: "11sp"
+
+        MDButton:
+            style: "text"
+            size_hint_x: None
+            width: dp(80)
+            on_release: root.app_ref.toggle_consent(root.payment)
+
+            MDButtonText:
+                text: "Revoke" if root.payment.get("sms_consent") else "Record"
+                font_size: "11sp"
+
+        MDButton:
+            style: "tonal"
+            theme_bg_color: "Custom"
+            md_bg_color: SECONDARY_CONTAINER
+            size_hint_x: None
+            width: dp(96)
+            disabled: root.payment.get("sms_status") == "sending" or not root.payment.get("sms_consent")
+            on_release: root.app_ref.request_send(root.payment)
+
+            MDButtonIcon:
+                icon: "send-outline"
+
+            MDButtonText:
+                text: "Wait" if root.payment.get("sms_status") == "sending" else ("Retry" if root.payment.get("sms_status") == "failed" else ("Resend" if root.payment.get("sms_status") == "sent" else "Send"))
+                font_size: "11sp"

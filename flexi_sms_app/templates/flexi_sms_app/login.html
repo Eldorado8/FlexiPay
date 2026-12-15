@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in | Flexi Pay</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { display: grid; min-height: 100vh; place-items: center; margin: 0; padding: 20px; color: #09090b; background: #fafafa; font-family: "Segoe UI", Arial, sans-serif; }
+    .card { width: min(420px, 100%); padding: 26px; border: 1px solid #e4e4e7; border-radius: 10px; background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / 4%); }
+    .card-header { margin-bottom: 20px; }
+    .brand { margin: 0; font-size: 25px; letter-spacing: -.5px; }
+    .muted { margin: 6px 0 0; color: #71717a; font-size: 14px; line-height: 1.5; }
+    label { display: block; margin: 14px 0 6px; font-size: 13px; font-weight: 550; }
+    input { width: 100%; min-height: 40px; padding: 8px 12px; border: 1px solid #e4e4e7; border-radius: 7px; color: #09090b; background: #fff; font: inherit; }
+    input:focus-visible { border-color: #86a995; outline: none; box-shadow: 0 0 0 3px rgb(22 101 52 / 14%); }
+    button { width: 100%; min-height: 38px; margin-top: 20px; border: 1px solid #166534; border-radius: 7px; color: #fff; background: #166534; font: inherit; font-size: 13px; font-weight: 550; cursor: pointer; }
+    button:hover { background: #14532d; }
+    button:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(22 101 52 / 20%); }
+    .errorlist { margin: 6px 0; padding: 0; color: #b91c1c; list-style: none; font-size: 13px; }
+    .alert { margin-bottom: 12px; padding: 10px 12px; border: 1px solid #fecaca; border-radius: 8px; color: #b91c1c; background: #fef2f2; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="card-header">
+      <h1 class="brand">Flexi Pay</h1>
+      <p class="muted">Sign in to manage payment records and SMS receipts.</p>
+    </div>
+    <div class="card-content">
+    {% if form.non_field_errors %}<div class="alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    <form method="post">
+      {% csrf_token %}
+      {% for field in form %}
+        <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+        {{ field }}
+        {{ field.errors }}
+      {% endfor %}
+      {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+      <button type="submit">Sign in</button>
+    </form>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flexi Pay | Payment SMS</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #09090b;
+      --muted: #71717a;
+      --line: #e4e4e7;
+      --paper: #fff;
+      --canvas: #fafafa;
+      --green: #166534;
+      --green-dark: #14532d;
+      --lime: #dcfce7;
+      --red: #b91c1c;
+      --amber: #a16207;
+      --radius: 10px;
+      --ring: #86a995;
+      font-family: "Segoe UI", Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--canvas); }
+    button, input { font: inherit; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding: 18px max(24px, calc((100% - 1240px) / 2)); background: var(--paper); border-bottom: 1px solid var(--line); }
+    .brand { display: flex; align-items: center; gap: 12px; font-size: 19px; font-weight: 750; letter-spacing: -.3px; }
+    .brand-mark { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 12px; color: var(--ink); background: var(--lime); }
+    .top-actions { display: flex; align-items: center; gap: 16px; }
+    .user-name { color: var(--muted); font-size: 13px; }
+    .link-button { border: 0; color: var(--green); background: transparent; font-weight: 650; cursor: pointer; }
+    main { width: min(1240px, calc(100% - 40px)); margin: 34px auto 64px; }
+    .intro { display: flex; justify-content: space-between; align-items: end; gap: 24px; margin-bottom: 24px; }
+    h1 { margin: 0 0 7px; font-size: clamp(26px, 4vw, 36px); letter-spacing: -1.2px; }
+    h2 { margin: 0; font-size: 19px; letter-spacing: -.35px; }
+    p { margin: 0; }
+    .muted { color: var(--muted); }
+    .status-note { padding: 11px 14px; border: 1px solid #e8d69f; border-radius: 10px; color: var(--amber); background: #fff9e8; font-size: 13px; }
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 22px; }
+    .metric, .card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); box-shadow: 0 1px 2px rgb(0 0 0 / 4%); }
+    .metric { padding: 19px 21px; }
+    .metric-label { color: var(--muted); font-size: 13px; }
+    .metric-value { margin-top: 7px; font-size: 27px; font-weight: 740; }
+    .workspace { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr); gap: 18px; align-items: start; }
+    .card { padding: 22px; }
+    .card-header { margin-bottom: 17px; }
+    .card-title { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -.35px; }
+    .card-description { margin-top: 6px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .card-content { min-width: 0; }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px 15px; }
+    .field { min-width: 0; }
+    .field.wide { grid-column: 1 / -1; }
+    .field label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 550; }
+    .field input:not([type="checkbox"]) { width: 100%; min-height: 40px; padding: 8px 12px; border: 1px solid var(--line); border-radius: calc(var(--radius) - 3px); color: var(--ink); background: #fff; outline: none; transition: box-shadow .15s, border-color .15s; }
+    .field input:focus-visible, .search input:focus-visible { border-color: var(--ring); outline: none; box-shadow: 0 0 0 3px rgb(22 101 52 / 14%); }
+    .field input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--green); vertical-align: middle; }
+    .field.checkbox label { display: flex; align-items: flex-start; gap: 9px; font-size: 13px; line-height: 1.45; }
+    .field-error, .errorlist { margin: 5px 0 0; color: var(--red); font-size: 12px; list-style: none; padding: 0; }
+    .help { margin-top: 5px; color: var(--muted); font-size: 11px; }
+    .button { display: inline-flex; min-height: 38px; justify-content: center; align-items: center; padding: 8px 14px; border: 1px solid var(--green); border-radius: calc(var(--radius) - 3px); color: #fff; background: var(--green); font-size: 13px; font-weight: 550; text-decoration: none; cursor: pointer; transition: background .15s, border-color .15s; }
+    .button:hover { background: var(--green-dark); }
+    .button:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(22 101 52 / 20%); }
+    .button.secondary { border-color: var(--line); color: var(--ink); background: #fff; }
+    .button.secondary:hover { border-color: #d4d4d8; background: #f4f4f5; }
+    .button:disabled { border-color: var(--line); color: #a1a1aa; background: #f4f4f5; cursor: not-allowed; }
+    .form-actions { margin-top: 16px; }
+    .divider { height: 1px; margin: 23px 0; background: var(--line); }
+    .upload-box { padding: 15px; border: 1px dashed #d4d4d8; border-radius: calc(var(--radius) - 2px); background: #fafafa; }
+    .upload-box input[type="file"] { display: block; width: 100%; margin: 12px 0; color: var(--muted); font-size: 13px; }
+    .template-link { color: var(--green); font-size: 12px; font-weight: 650; }
+    .messages { display: grid; gap: 8px; margin: 0 0 18px; }
+    .message { padding: 12px 14px; border: 1px solid #bbf7d0; border-radius: calc(var(--radius) - 2px); color: var(--green-dark); background: #f0fdf4; font-size: 13px; }
+    .message.error { border-color: #fecaca; color: var(--red); background: #fef2f2; }
+    .message.warning { border-color: #fde68a; color: var(--amber); background: #fffbeb; }
+    .payments { margin-top: 22px; overflow: hidden; }
+    .table-head { display: flex; justify-content: space-between; align-items: end; gap: 18px; padding: 21px 22px; border-bottom: 1px solid var(--line); }
+    .search { display: flex; gap: 7px; }
+    .search input { width: min(260px, 42vw); min-height: 39px; padding: 8px 10px; border: 1px solid #cad6ce; border-radius: 8px; }
+    .search .button { min-height: 39px; padding: 7px 12px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th { padding: 11px 15px; color: var(--muted); background: #fafafa; font-size: 11px; font-weight: 550; }
+    td { padding: 14px 15px; border-top: 1px solid #edf1ed; font-size: 13px; vertical-align: top; }
+    tbody tr:hover { background: #fafafa; }
+    .client-name { font-weight: 680; }
+    .subline { margin-top: 4px; color: var(--muted); font-size: 11px; }
+    .amount { white-space: nowrap; font-weight: 680; }
+    .pill { display: inline-flex; padding: 3px 9px; border: 1px solid transparent; border-radius: 999px; font-size: 11px; font-weight: 550; text-transform: capitalize; }
+    .pill.pending { border-color: #fde68a; color: #854d0e; background: #fefce8; }
+    .pill.sent { border-color: #bbf7d0; color: #166534; background: #f0fdf4; }
+    .pill.failed { border-color: #fecaca; color: #b91c1c; background: #fef2f2; }
+    .pill.sending { border-color: #bfdbfe; color: #1d4ed8; background: #eff6ff; }
+    .extra-details { margin-top: 7px; color: var(--muted); font-size: 11px; }
+    .extra-details summary { cursor: pointer; color: var(--green); }
+    .extra-details dl { margin: 6px 0 0; }
+    .extra-details dt { font-weight: 650; }
+    .extra-details dd { margin: 0 0 5px; overflow-wrap: anywhere; }
+    .sms-action { min-width: 102px; min-height: 34px; padding: 6px 9px; font-size: 11px; }
+    .sms-help { max-width: 180px; margin-top: 5px; color: var(--muted); font-size: 10px; }
+    .pagination { display: flex; justify-content: space-between; align-items: center; padding: 15px 20px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+    .pagination a { color: var(--green); font-weight: 650; text-decoration: none; }
+    .empty { padding: 38px 20px; color: var(--muted); text-align: center; }
+    @media (max-width: 900px) { .workspace { grid-template-columns: 1fr; } }
+    @media (max-width: 620px) {
+      main { width: min(100% - 24px, 1240px); margin-top: 22px; }
+      .topbar { padding: 13px 14px; }
+      .user-name { display: none; }
+      .intro { align-items: start; flex-direction: column; }
+      .metrics { gap: 8px; }
+      .metric { padding: 13px 12px; }
+      .metric-value { font-size: 21px; }
+      .metric-label { font-size: 11px; }
+      .card { padding: 17px; }
+      .form-grid { grid-template-columns: 1fr; }
+      .field.wide { grid-column: auto; }
+      .table-head { align-items: start; flex-direction: column; }
+      .search { width: 100%; }
+      .search input { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">F</span><span>Flexi Pay <span class="muted">/ SMS desk</span></span></div>
+    <div class="top-actions">
+      <span class="user-name">Signed in as {{ request.user.get_username }}</span>
+      <form method="post" action="{% url 'logout' %}">
+        {% csrf_token %}
+        <button class="link-button" type="submit">Sign out</button>
+      </form>
+    </div>
+  </header>
+  <main>
+    <div class="intro">
+      <div>
+        <h1>Payment notifications</h1>
+        <p class="muted">Record client deposits and send clear SMS receipts.</p>
+      </div>
+      {% if not sms_ready %}
+        <div class="status-note" role="status">SMS is paused until SMSPoP credentials and an approved sender ID are configured.</div>
+      {% endif %}
+    </div>
+
+    {% if messages %}
+      <div class="messages">
+        {% for message in messages %}
+          <div class="message{% if message.tags %} {{ message.tags }}{% endif %}" role="alert">{{ message }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    <section class="metrics" aria-label="Payment overview">
+      <article class="metric card"><div class="metric-label">Clients</div><div class="metric-value">{{ client_count }}</div></article>
+      <article class="metric card"><div class="metric-label">Payment records</div><div class="metric-value">{{ payment_count }}</div></article>
+      <article class="metric card"><div class="metric-label">Receipts awaiting SMS</div><div class="metric-value">{{ pending_sms_count }}</div></article>
+    </section>
+
+    <section class="workspace">
+      <article class="card">
+        <div class="card-header">
+          <h2 class="card-title">Add a payment</h2>
+          <p class="card-description">Enter client details and payment information. The record is saved without sending an SMS until you choose to send it.</p>
+        </div>
+        <div class="card-content">
+        <form method="post" action="{% url 'add_payment' %}">
+          {% csrf_token %}
+          <div class="form-grid">
+            {% for field in payment_form %}
+              <div class="field{% if field.name == 'sms_consent' %} wide checkbox{% endif %}">
+                {% if field.name == 'sms_consent' %}
+                  <label>{{ field }}<span>{{ field.label }}</span></label>
+                {% else %}
+                  {{ field.label_tag }}{{ field }}
+                {% endif %}
+                {% if field.help_text %}<div class="help">{{ field.help_text }}</div>{% endif %}
+                {% for error in field.errors %}<div class="field-error">{{ error }}</div>{% endfor %}
+              </div>
+            {% endfor %}
+          </div>
+          <div class="form-actions"><button class="button" type="submit">Save payment</button></div>
+        </form>
+
+        <div class="divider"></div>
+        <div class="card-header">
+          <h2 class="card-title">Import a CSV</h2>
+          <p class="card-description">Required columns: client name, phone number and amount paid. Other columns are kept with the payment.</p>
+        </div>
+        <form class="upload-box" method="post" action="{% url 'import_csv' %}" enctype="multipart/form-data">
+          {% csrf_token %}
+          <label for="{{ upload_form.file.id_for_label }}"><strong>{{ upload_form.file.label }}</strong></label>
+          {{ upload_form.file }}
+          {% if upload_form.file.help_text %}<div class="help">{{ upload_form.file.help_text }}</div>{% endif %}
+          {% for error in upload_form.file.errors %}<div class="field-error">{{ error }}</div>{% endfor %}
+          <div class="form-actions"><button class="button secondary" type="submit">Validate and import</button></div>
+        </form>
+        <p style="margin-top:11px"><a class="template-link" href="{% url 'csv_template' %}">Download the CSV header template</a></p>
+        </div>
+      </article>
+
+      <aside class="card">
+        <div class="card-header">
+          <h2 class="card-title">Receipt SMS</h2>
+          <p class="card-description">Each payment has an individual send action. Resending a receipt requires confirmation and client consent.</p>
+        </div>
+        <div class="card-content">
+        <div class="upload-box">
+          <strong>Default message</strong>
+          <p class="help" style="font-size:12px;line-height:1.6;margin-top:8px">“Hi [client], Flexi Pay received your payment of [amount] on [date]. Account: [account]. Reference: [reference]. Thank you.”</p>
+        </div>
+        <p class="help" style="margin-top:13px">The wording and extra CSV-column placeholders can be customized with <code>FLEXIPAY_SMS_TEMPLATE</code>. SMS credentials are read from environment variables, never stored in the database.</p>
+        </div>
+      </aside>
+    </section>
+
+    <section class="card payments">
+      <div class="table-head">
+        <div><h2>Recent payments</h2><p class="help" style="margin-top:5px">Showing up to 20 records per page.</p></div>
+        <form class="search" method="get" action="{% url 'dashboard' %}">
+          <input type="search" name="q" value="{{ search }}" placeholder="Search name, phone, account">
+          <button class="button secondary" type="submit">Search</button>
+        </form>
+      </div>
+      {% if payments %}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Client</th><th>Payment</th><th>Details</th><th>SMS</th><th>Action</th></tr>
+            </thead>
+            <tbody>
+              {% for payment in payments %}
+                <tr>
+                  <td>
+                    <div class="client-name">{{ payment.client.full_name }}</div>
+                    <div class="subline">{{ payment.client.phone_number }}</div>
+                    {% if payment.client.account_number %}<div class="subline">Account {{ payment.client.account_number }}</div>{% endif %}
+                  </td>
+                  <td>
+                    <div class="amount">{% if payment.currency %}{{ payment.currency }} {% endif %}{{ payment.amount_paid|floatformat:2 }}</div>
+                    <div class="subline">{{ payment.payment_date|date:"M j, Y" }}</div>
+                  </td>
+                  <td>
+                    {% if payment.transaction_reference %}<div>Ref: {{ payment.transaction_reference }}</div>{% endif %}
+                    {% if payment.payment_method %}<div class="subline">{{ payment.payment_method }}</div>{% endif %}
+                    {% if payment.additional_fields %}
+                      <details class="extra-details">
+                        <summary>{{ payment.additional_fields|length }} extra field(s)</summary>
+                        <dl>{% for key, value in payment.additional_fields.items %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+                      </details>
+                    {% endif %}
+                  </td>
+                  <td>
+                    <span class="pill {{ payment.sms_status }}" role="status">{{ payment.get_sms_status_display }}</span>
+                    {% if payment.sms_status == 'failed' and payment.last_sms_error %}<div class="sms-help">{{ payment.last_sms_error }}</div>{% endif %}
+                    {% if payment.sms_status == 'sent' and payment.last_sms_error %}<div class="sms-help">Last resend failed: {{ payment.last_sms_error }}</div>{% endif %}
+                    {% if payment.sms_sent_at %}<div class="sms-help">{{ payment.sms_sent_at|date:"M j, Y H:i" }}</div>{% endif %}
+                  </td>
+                  <td>
+                    {% if payment.sms_status == 'sent' %}
+                      {% if payment.client.sms_consent %}
+                        <form method="post" action="{% url 'send_sms' payment.id %}" onsubmit="return confirm('This receipt was already sent. Resend it? This will send another SMS and may use your SMSPoP credit.');">
+                          {% csrf_token %}
+                          <input type="hidden" name="resend" value="1">
+                          <button class="button secondary sms-action" type="submit">Resend SMS</button>
+                        </form>
+                      {% else %}
+                        <button class="button secondary sms-action" type="button" disabled>Consent needed</button>
+                        <div class="sms-help">Record consent before resending.</div>
+                      {% endif %}
+                    {% elif not payment.client.sms_consent %}
+                      <button class="button secondary sms-action" type="button" disabled>Consent needed</button>
+                      <div class="sms-help">Record consent before sending.</div>
+                    {% elif payment.sms_status == 'sending' %}
+                      <button class="button secondary sms-action" type="button" disabled>Sending...</button>
+                    {% else %}
+                      <form method="post" action="{% url 'send_sms' payment.id %}">
+                        {% csrf_token %}
+                        <button class="button sms-action" type="submit">{% if payment.sms_status == 'failed' %}Retry SMS{% else %}Send SMS{% endif %}</button>
+                      </form>
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if payments.has_other_pages %}
+          <nav class="pagination" aria-label="Payment pages">
+            <span>Page {{ payments.number }} of {{ payments.paginator.num_pages }}</span>
+            <span>
+              {% if payments.has_previous %}<a href="?q={{ search|urlencode }}&page={{ payments.previous_page_number }}">Previous</a>{% endif %}
+              {% if payments.has_next %}<a style="margin-left:14px" href="?q={{ search|urlencode }}&page={{ payments.next_page_number }}">Next</a>{% endif %}
+            </span>
+          </nav>
+        {% endif %}
+      {% else %}
+        <div class="empty">No payment records yet. Add a payment or import your CSV to get started.</div>
+      {% endif %}
+    </section>
+  </main>
+</body>
+</html>

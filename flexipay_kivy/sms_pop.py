@@ -1,9 +1,12 @@
+import ctypes
 import json
 import os
+from ctypes import wintypes
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 import re
+import secrets
 from string import Template
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -71,6 +74,167 @@ class BatchPlan:
         )
 
 
+class _DataBlob(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+def _dpapi_transform(data, *, protect):
+    if os.name != "nt":
+        raise SmsPopConfigurationError(
+            "Secure SMSPoP credential storage is only available on Windows."
+        )
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    input_buffer = ctypes.create_string_buffer(data, len(data))
+    input_blob = _DataBlob(
+        len(data),
+        ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_ubyte)),
+    )
+    output_blob = _DataBlob()
+    if protect:
+        transform = crypt32.CryptProtectData
+        transform.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_DataBlob),
+            wintypes.LPVOID,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+        transform.restype = wintypes.BOOL
+        succeeded = transform(
+            ctypes.byref(input_blob),
+            "Flexi Pay SMSPoP credentials",
+            None,
+            None,
+            None,
+            1,
+            ctypes.byref(output_blob),
+        )
+    else:
+        transform = crypt32.CryptUnprotectData
+        transform.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.POINTER(_DataBlob),
+            wintypes.LPVOID,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+        transform.restype = wintypes.BOOL
+        succeeded = transform(
+            ctypes.byref(input_blob),
+            None,
+            None,
+            None,
+            None,
+            1,
+            ctypes.byref(output_blob),
+        )
+    if not succeeded:
+        error = ctypes.WinError(ctypes.get_last_error())
+        raise SmsPopConfigurationError(
+            f"Windows could not {'protect' if protect else 'unlock'} "
+            f"the saved SMSPoP credentials: {error}"
+        ) from error
+
+    try:
+        return ctypes.string_at(output_blob.pbData, output_blob.cbData)
+    finally:
+        local_free = kernel32.LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free.restype = ctypes.c_void_p
+        local_free(ctypes.cast(output_blob.pbData, ctypes.c_void_p))
+
+
+def validate_sms_pop_config(api_key, sender_id):
+    api_key = str(api_key or "").strip()
+    sender_id = str(sender_id or "").strip()
+    missing = []
+    if not api_key:
+        missing.append("SMSPOP_API_KEY")
+    if not sender_id:
+        missing.append("SMSPOP_SENDER_ID")
+    if missing:
+        raise SmsPopConfigurationError(
+            "Enter " + " and ".join(missing) + " in SMS settings."
+        )
+    if not re.fullmatch(r"[A-Za-z0-9]{3,11}", sender_id):
+        raise SmsPopConfigurationError(
+            "SMSPOP_SENDER_ID must be 3 to 11 letters or numbers."
+        )
+    return SmsPopConfig(api_key=api_key, sender_id=sender_id)
+
+
+def save_sms_pop_credentials(path, api_key, sender_id):
+    config = validate_sms_pop_config(api_key, sender_id)
+    payload = json.dumps(
+        {"api_key": config.api_key, "sender_id": config.sender_id}
+    ).encode("utf-8")
+    protected = _dpapi_transform(payload, protect=True)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(
+        f"{path.name}.{secrets.token_hex(8)}.tmp"
+    )
+    try:
+        temporary_path.write_bytes(protected)
+        temporary_path.replace(path)
+    except OSError:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    return config
+
+
+def load_saved_sms_pop_credentials(path):
+    path = Path(path)
+    try:
+        protected = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SmsPopConfigurationError(
+            f"Could not read saved SMSPoP credentials: {error}"
+        ) from error
+
+    payload = _dpapi_transform(protected, protect=False)
+    try:
+        credentials = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SmsPopConfigurationError(
+            "Saved SMSPoP credentials are invalid. Enter them again in SMS settings."
+        ) from error
+    if not isinstance(credentials, dict):
+        raise SmsPopConfigurationError(
+            "Saved SMSPoP credentials are invalid. Enter them again in SMS settings."
+        )
+    return validate_sms_pop_config(
+        credentials.get("api_key"),
+        credentials.get("sender_id"),
+    )
+
+
+def clear_saved_sms_pop_credentials(path):
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise SmsPopConfigurationError(
+            f"Could not remove saved SMSPoP credentials: {error}"
+        ) from error
+    return True
+
+
 def _parse_env_value(value):
     value = value.strip()
     if value[:1] in {"'", '"'}:
@@ -82,7 +246,12 @@ def _parse_env_value(value):
     return value.partition(" #")[0].rstrip()
 
 
-def load_sms_pop_config(env_path=None):
+def load_sms_pop_config(env_path=None, *, credentials_path=None):
+    if credentials_path is not None:
+        saved_config = load_saved_sms_pop_credentials(credentials_path)
+        if saved_config is not None:
+            return saved_config
+
     env_values = {}
     env_path = Path(env_path or PROJECT_ROOT / ".env")
     if env_path.is_file():
@@ -105,20 +274,7 @@ def load_sms_pop_config(env_path=None):
 
     api_key = os.environ.get("SMSPOP_API_KEY") or env_values.get("SMSPOP_API_KEY", "")
     sender_id = os.environ.get("SMSPOP_SENDER_ID") or env_values.get("SMSPOP_SENDER_ID", "")
-    missing = []
-    if not api_key:
-        missing.append("SMSPOP_API_KEY")
-    if not sender_id:
-        missing.append("SMSPOP_SENDER_ID")
-    if missing:
-        raise SmsPopConfigurationError(
-            "Set " + " and ".join(missing) + " in the project .env file."
-        )
-    if not re.fullmatch(r"[A-Za-z0-9]{3,11}", sender_id):
-        raise SmsPopConfigurationError(
-            "SMSPOP_SENDER_ID must be 3 to 11 letters or numbers."
-        )
-    return SmsPopConfig(api_key=api_key, sender_id=sender_id)
+    return validate_sms_pop_config(api_key, sender_id)
 
 
 def normalize_zimbabwe_number(phone_number):

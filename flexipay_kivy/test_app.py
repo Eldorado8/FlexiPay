@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,17 +7,27 @@ import tempfile
 import unittest
 import csv
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 from flexipay_kivy.csv_import import CSV_TEMPLATE_HEADERS, CsvImportError, parse_csv
+from flexipay_kivy.updater import (
+    INSTALLER_ASSET_NAME,
+    ReleaseUpdate,
+    UpdateError,
+    download_installer,
+    find_latest_update,
+)
 from flexipay_kivy.sms_pop import (
     SmsPopConfig,
     SmsPopConfigurationError,
     SmsPopError,
+    load_saved_sms_pop_credentials,
     format_phone_number_for_display,
     load_sms_pop_config,
     normalize_zimbabwe_number,
     render_receipt,
+    save_sms_pop_credentials,
     send_message,
 )
 from flexipay_kivy.storage import (
@@ -26,6 +37,108 @@ from flexipay_kivy.storage import (
     NotAuthenticatedError,
     UsernameTaken,
 )
+
+
+class ReleaseUpdateTests(unittest.TestCase):
+    class Response(BytesIO):
+        def __init__(self, content, headers=None):
+            super().__init__(content)
+            self.headers = headers or {}
+
+    @staticmethod
+    def release_payload(version, installer, *, digest=None):
+        data = {
+            "tag_name": f"v{version}",
+            "html_url": (
+                "https://github.com/Eldorado8/FlexiPay/releases/tag/"
+                f"v{version}"
+            ),
+            "body": "Release notes",
+            "assets": [],
+        }
+        if installer:
+            data["assets"].append(
+                {
+                    "name": INSTALLER_ASSET_NAME,
+                    "browser_download_url": (
+                        f"https://github.com/Eldorado8/FlexiPay/releases/download/"
+                        f"v{version}/{INSTALLER_ASSET_NAME}"
+                    ),
+                    "digest": digest,
+                    "size": installer,
+                }
+            )
+        return json.dumps(data).encode("utf-8")
+
+    def test_release_check_returns_none_when_current_version_is_latest(self):
+        response = self.Response(self.release_payload("1.2.0", None))
+        update = find_latest_update("1.2.0", opener=lambda *_args, **_kwargs: response)
+        self.assertIsNone(update)
+
+    def test_release_check_requires_github_digest_and_installer(self):
+        response = self.Response(self.release_payload("1.2.0", 10, digest=None))
+        with self.assertRaisesRegex(UpdateError, "SHA-256 digest"):
+            find_latest_update("1.0.0", opener=lambda *_args, **_kwargs: response)
+
+    def test_release_installer_download_succeeds_after_digest_verification(self):
+        payload = b"verified installer bytes"
+        response = self.Response(
+            self.release_payload(
+                "1.2.0",
+                len(payload),
+                digest="sha256:" + hashlib.sha256(payload).hexdigest(),
+            )
+        )
+        update = find_latest_update(
+            "1.0.0",
+            opener=lambda *_args, **_kwargs: response,
+        )
+        self.assertEqual(update.version, "1.2.0")
+
+        with tempfile.TemporaryDirectory() as directory:
+            installer_response = self.Response(
+                payload,
+                {"Content-Length": str(len(payload))},
+            )
+            path = download_installer(
+                update,
+                directory,
+                opener=lambda *_args, **_kwargs: installer_response,
+            )
+            self.assertEqual(path.read_bytes(), payload)
+
+    def test_installer_download_verifies_digest_and_removes_bad_partial(self):
+        payload = b"installer bytes"
+        update = ReleaseUpdate(
+            tag_name="v1.2.0",
+            version="1.2.0",
+            html_url="https://github.com/Eldorado8/FlexiPay/releases/tag/v1.2.0",
+            notes="",
+            download_url=(
+                "https://github.com/Eldorado8/FlexiPay/releases/download/"
+                f"v1.2.0/{INSTALLER_ASSET_NAME}"
+            ),
+            sha256=hashlib.sha256(b"different installer").hexdigest(),
+            size=len(payload),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            response = self.Response(payload, {"Content-Length": str(len(payload))})
+            with self.assertRaisesRegex(UpdateError, "SHA-256"):
+                download_installer(
+                    update,
+                    directory,
+                    opener=lambda *_args, **_kwargs: response,
+                )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_release_installer_url_must_be_https_github(self):
+        payload = json.loads(
+            self.release_payload("1.2.0", 10, digest="sha256:" + "a" * 64)
+        )
+        payload["assets"][0]["browser_download_url"] = "https://example.com/installer.exe"
+        response = self.Response(json.dumps(payload).encode("utf-8"))
+        with self.assertRaisesRegex(UpdateError, "trusted GitHub URL"):
+            find_latest_update("1.0.0", opener=lambda *_args, **_kwargs: response)
 
 
 class StorageTests(unittest.TestCase):
@@ -381,6 +494,45 @@ class ConfigurationTests(unittest.TestCase):
                 os.environ.pop("SMSPOP_SENDER_ID", None)
                 with self.assertRaisesRegex(SmsPopConfigurationError, "SMSPOP_SENDER_ID"):
                     load_sms_pop_config(env_path)
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI is required")
+    def test_gui_credentials_are_encrypted_and_override_environment_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / "settings.env"
+            env_path.write_text(
+                "SMSPOP_API_KEY=environment-key\nSMSPOP_SENDER_ID=ENVAPP\n",
+                encoding="utf-8",
+            )
+            credentials_path = Path(directory) / "sms_pop_credentials.dpapi"
+            saved = save_sms_pop_credentials(
+                credentials_path,
+                "gui-key-for-test",
+                "GUIAPP",
+            )
+            encrypted_contents = credentials_path.read_bytes()
+            with patch.dict(os.environ):
+                os.environ.pop("SMSPOP_API_KEY", None)
+                os.environ.pop("SMSPOP_SENDER_ID", None)
+                loaded = load_sms_pop_config(
+                    env_path,
+                    credentials_path=credentials_path,
+                )
+            self.assertEqual(saved, loaded)
+            self.assertEqual(
+                load_saved_sms_pop_credentials(credentials_path),
+                saved,
+            )
+            self.assertNotIn(b"gui-key-for-test", encrypted_contents)
+            self.assertNotIn(b"GUIAPP", encrypted_contents)
+
+    def test_invalid_gui_sender_id_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(SmsPopConfigurationError, "3 to 11"):
+                save_sms_pop_credentials(
+                    Path(directory) / "credentials.dpapi",
+                    "test-key",
+                    "not valid",
+                )
 
 
 class SmsPopTests(unittest.TestCase):

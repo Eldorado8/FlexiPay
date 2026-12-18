@@ -1,0 +1,84 @@
+name: Build and publish Windows release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install application and build dependencies
+        run: python -m pip install -r flexipay_kivy\requirements-build.txt
+
+      - name: Verify release tag and application version
+        shell: pwsh
+        run: |
+          $version = python -c "from flexipay_kivy.version import __version__; print(__version__)"
+          if (-not $env:GITHUB_REF_NAME.StartsWith("v") -or $env:GITHUB_REF_NAME.Substring(1) -ne $version) {
+            throw "Release tag $env:GITHUB_REF_NAME must match flexipay_kivy/version.py (v$version)."
+          }
+
+      - name: Run standalone tests
+        run: python -m unittest discover -s flexipay_kivy -p "test_*.py" -v
+
+      - name: Generate Windows icon
+        run: >-
+          python -c "from pathlib import Path; from PIL import Image;
+          Path('build').mkdir(parents=True, exist_ok=True);
+          Image.open(Path('flexipay_kivy') / 'assets' / 'flexipay_window_icon.png').save(
+          Path('build') / 'flexipay.ico', format='ICO',
+          sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+      - name: Build Windows application
+        run: >-
+          python -m PyInstaller --clean --noconfirm --windowed --onedir
+          --name FlexiPay
+          --icon build\flexipay.ico
+          --add-data "flexipay_kivy\main.kv;flexipay_kivy"
+          --add-data "flexipay_kivy\assets;flexipay_kivy\assets"
+          --collect-data kivymd
+          --collect-submodules kivymd
+          --collect-all pystray
+          --collect-all PIL
+          run_flexipay.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build per-user Windows installer
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $compiler = @(
+            "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $compiler) {
+            throw "Could not find the Inno Setup compiler."
+          }
+          & $compiler "/DAppVersion=$version" ".\flexipay_kivy\installer.iss"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" `
+            ".\dist\installer\FlexiPay-Setup.exe" `
+            --title "Flexi Pay $env:GITHUB_REF_NAME" `
+            --generate-notes

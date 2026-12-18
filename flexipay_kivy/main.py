@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
+import sys
 import threading
 
 from kivy.clock import Clock
@@ -50,13 +52,22 @@ from .sms_pop import (
     DEFAULT_TEMPLATE,
     SmsPopAuthError,
     SmsPopError,
+    clear_saved_sms_pop_credentials,
     format_phone_number_for_display,
     load_sms_pop_config,
     prepare_batch_plan,
     render_receipt,
+    save_sms_pop_credentials,
     send_message,
 )
 from .storage import AuthenticationError, FlexiStore, app_data_directory
+from .updater import UpdateError, download_installer, find_latest_update
+from .version import __version__
+
+
+APP_PACKAGE_DIRECTORY = Path(
+    getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)
+) / "flexipay_kivy"
 
 
 COLORS = {
@@ -148,12 +159,15 @@ class FlexiPayApp(MDApp):
         self._exit_requested = False
         self._remembered_token = None
         self._remember_expiration_event = None
-        Window.bind(on_request_close=self._on_window_close)
-        self.logo_path = str(Path(__file__).parent / "assets" / "flexipay_logo.png")
-        self.icon = str(
-            Path(__file__).parent / "assets" / "flexipay_window_icon.png"
+        self._update_check_in_progress = False
+        self._update_status = (
+            f"Flexi Pay v{__version__}; automatic update check is unavailable "
+            "when running from source."
         )
-        Builder.load_file(str(Path(__file__).with_suffix(".kv")))
+        Window.bind(on_request_close=self._on_window_close)
+        self.logo_path = str(APP_PACKAGE_DIRECTORY / "assets" / "flexipay_logo.png")
+        self.icon = str(APP_PACKAGE_DIRECTORY / "assets" / "flexipay_window_icon.png")
+        Builder.load_file(str(APP_PACKAGE_DIRECTORY / "main.kv"))
 
         self.store = FlexiStore()
         self.config = None
@@ -179,11 +193,18 @@ class FlexiPayApp(MDApp):
         self.auth_widget.has_users = self.store.has_users()
         self._load_sms_config()
         self._restore_remembered_session()
+        if getattr(sys, "frozen", False):
+            self._update_status = "Checking for updates..."
+            Clock.schedule_once(self._check_for_updates, 8)
         return self.root_manager
 
     @property
     def remembered_session_path(self):
         return app_data_directory() / "remembered_session.token"
+
+    @property
+    def sms_pop_credentials_path(self):
+        return app_data_directory() / "sms_pop_credentials.dpapi"
 
     def _remove_remembered_session(self):
         path = self.remembered_session_path
@@ -340,6 +361,163 @@ class FlexiPayApp(MDApp):
     def _restore_window(self):
         Window.show()
         Window.maximize()
+
+    def _check_for_updates(self, *_args, manual=False):
+        if not getattr(sys, "frozen", False):
+            self._update_status = (
+                "Automatic updates are available in the installed Windows app."
+            )
+            if manual:
+                self._show_message(
+                    "Updates unavailable",
+                    "Install the packaged Windows app to use automatic updates.",
+                )
+            return
+        if self._update_check_in_progress:
+            if manual:
+                self._show_message(
+                    "Update check in progress",
+                    "Flexi Pay is already checking for updates.",
+                )
+            return
+
+        self._update_check_in_progress = True
+        self._update_status = "Checking GitHub Releases..."
+
+        def check_and_download():
+            try:
+                update = find_latest_update(__version__)
+                installer_path = (
+                    download_installer(
+                        update,
+                        app_data_directory() / "updates",
+                    )
+                    if update is not None
+                    else None
+                )
+                error_message = ""
+            except (UpdateError, OSError) as error:
+                update = None
+                installer_path = None
+                error_message = str(error)
+            Clock.schedule_once(
+                lambda *_: self._finish_update_check(
+                    update,
+                    installer_path,
+                    error_message,
+                    manual,
+                ),
+                0,
+            )
+
+        threading.Thread(
+            target=check_and_download,
+            name="FlexiPayUpdateCheck",
+            daemon=True,
+        ).start()
+
+    def check_for_updates(self):
+        self._check_for_updates(manual=True)
+
+    def _finish_update_check(self, update, installer_path, error_message, manual):
+        self._update_check_in_progress = False
+        if error_message:
+            self._update_status = error_message
+            if manual:
+                self._show_message("Update check failed", error_message)
+            self._schedule_next_update_check()
+            return
+        if update is None:
+            self._update_status = f"Flexi Pay v{__version__} is up to date."
+            if manual:
+                self._show_message("No updates available", self._update_status)
+            self._schedule_next_update_check()
+            return
+
+        self._update_status = (
+            f"Version {update.version} is available; verified installer downloaded."
+        )
+        self._show_update_dialog(update, installer_path)
+
+    def _schedule_next_update_check(self):
+        Clock.schedule_once(self._check_for_updates, 24 * 60 * 60)
+
+    def _show_update_dialog(self, update, installer_path):
+        dialog = None
+        install_button = MDButton(
+            MDButtonText(text="Install and restart"),
+            style="filled",
+            theme_bg_color="Custom",
+            md_bg_color=COLORS["navy"],
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(170),
+        )
+        install_button.bind(
+            on_release=lambda *_: self._install_downloaded_update(
+                update,
+                installer_path,
+                dialog,
+            )
+        )
+        later_button = MDButton(
+            MDButtonText(text="Later"),
+            style="text",
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(90),
+        )
+        later_button.bind(on_release=lambda *_: dialog.dismiss())
+        notes = update.notes.strip()
+        if len(notes) > 800:
+            notes = notes[:797].rstrip() + "..."
+        supporting_text = (
+            f"Version {update.version} is ready. The installer was downloaded "
+            "and its SHA-256 digest verified.\n\n"
+            f"{notes or 'No release notes were provided.'}"
+        )
+        dialog = MDDialog(
+            MDDialogHeadlineText(text="Flexi Pay update available"),
+            MDDialogSupportingText(text=supporting_text),
+            MDDialogButtonContainer(
+                Widget(),
+                later_button,
+                install_button,
+            ),
+        )
+        dialog.open()
+
+    def _install_downloaded_update(self, update, installer_path, dialog):
+        updates_directory = (app_data_directory() / "updates").resolve()
+        installer_path = Path(installer_path).resolve()
+        if (
+            not getattr(sys, "frozen", False)
+            or not installer_path.is_relative_to(updates_directory)
+            or not installer_path.is_file()
+        ):
+            dialog.dismiss()
+            self._show_message(
+                "Could not install update",
+                "The verified installer is no longer available. Check for updates "
+                "again and retry.",
+            )
+            return
+        try:
+            subprocess.Popen(
+                [str(installer_path), "/SILENT", "/NORESTART"],
+                close_fds=True,
+            )
+        except OSError as error:
+            dialog.dismiss()
+            self._show_message(
+                "Could not start the installer",
+                f"Version {update.version} was downloaded, but Windows could not "
+                f"start the installer: {error}",
+            )
+            return
+        dialog.dismiss()
+        self._exit_requested = True
+        Clock.schedule_once(lambda *_: self.stop(), 0)
 
     def _exit_from_tray(self, *_):
         self._exit_requested = True
@@ -512,7 +690,8 @@ class FlexiPayApp(MDApp):
             MDDialogSupportingText(
                 text=(
                     f"Signed in as {self.root_widget.current_username}. "
-                    "Exports contain only this account's client and payment data."
+                    "Exports contain only this account's client and payment data.\n"
+                    f"{self._update_status}"
                 )
             ),
             MDDialogButtonContainer(
@@ -588,7 +767,9 @@ class FlexiPayApp(MDApp):
 
     def _load_sms_config(self):
         try:
-            self.config = load_sms_pop_config()
+            self.config = load_sms_pop_config(
+                credentials_path=self.sms_pop_credentials_path
+            )
         except SmsPopError as error:
             self.config = None
             self.config_error = str(error)
@@ -904,17 +1085,121 @@ class FlexiPayApp(MDApp):
 
     def show_sms_settings(self):
         self._load_sms_config()
-        env_path = Path(__file__).resolve().parents[1] / ".env"
-        message = (
-            f"Credentials: {'configured' if self.config else 'not configured'}\n"
-            "Token and sender ID are read from the project .env file and are "
-            "never shown or stored in the local database.\n\n"
-            "Required entries:\nSMSPOP_API_KEY=...\nSMSPOP_SENDER_ID=...\n\n"
-            f".env path: {env_path}"
+        credentials_path = self.sms_pop_credentials_path
+        api_key_field = MDTextField(
+            MDTextFieldHintText(text="SMSPoP API key"),
+            mode="outlined",
+            multiline=False,
+            password=True,
+            size_hint_y=None,
+            height=dp(56),
         )
-        if not self.config:
-            message = f"{self.config_error}\n\n{message}"
-        self._show_message("SMSPoP settings", message)
+        sender_id_field = MDTextField(
+            MDTextFieldHintText(text="Approved sender ID"),
+            mode="outlined",
+            multiline=False,
+            text=self.config.sender_id if self.config else "",
+            size_hint_y=None,
+            height=dp(56),
+        )
+        error_label = MDLabel(
+            text=self.config_error,
+            theme_text_color="Custom",
+            text_color=COLORS["red"],
+            size_hint_y=None,
+            height=dp(28),
+        )
+        content = MDDialogContentContainer(
+            api_key_field,
+            sender_id_field,
+            error_label,
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(180),
+            spacing=dp(8),
+            padding=(dp(24), dp(8), dp(24), dp(8)),
+        )
+        dialog = None
+
+        def save_credentials(*_):
+            current_key = self.config.api_key if self.config else ""
+            try:
+                save_sms_pop_credentials(
+                    credentials_path,
+                    api_key_field.text.strip() or current_key,
+                    sender_id_field.text,
+                )
+            except SmsPopError as error:
+                error_label.text = str(error)
+                return
+            except OSError as error:
+                error_label.text = f"Could not save SMSPoP settings: {error}"
+                return
+            dialog.dismiss()
+            self._load_sms_config()
+            self._show_message(
+                "SMSPoP settings saved",
+                "The credentials are encrypted for this Windows user and are "
+                "ready for SMS receipts.",
+            )
+
+        def forget_credentials(*_):
+            try:
+                clear_saved_sms_pop_credentials(credentials_path)
+            except SmsPopError as error:
+                error_label.text = str(error)
+                return
+            dialog.dismiss()
+            self._load_sms_config()
+            self._show_message(
+                "Saved credentials removed",
+                "SMSPoP will use environment or .env credentials if configured.",
+            )
+
+        cancel_button = MDButton(
+            MDButtonText(text="Cancel"),
+            style="text",
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(82),
+        )
+        cancel_button.bind(on_release=lambda *_: dialog.dismiss())
+        forget_button = MDButton(
+            MDButtonText(text="Forget saved"),
+            style="outlined",
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(118),
+        )
+        forget_button.bind(on_release=forget_credentials)
+        save_button = MDButton(
+            MDButtonText(text="Save credentials"),
+            style="filled",
+            theme_bg_color="Custom",
+            md_bg_color=COLORS["navy"],
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(144),
+        )
+        save_button.bind(on_release=save_credentials)
+        dialog = MDDialog(
+            MDDialogHeadlineText(text="SMSPoP settings"),
+            MDDialogSupportingText(
+                text=(
+                    "Enter your API key and approved sender ID. The API key is "
+                    "hidden while typing and saved encrypted for this Windows user. "
+                    "Leave the key blank to keep the current one."
+                )
+            ),
+            content,
+            MDDialogButtonContainer(
+                Widget(),
+                cancel_button,
+                forget_button,
+                save_button,
+            ),
+        )
+        dialog.open()
 
     def show_extra_fields(self, payment):
         fields = payment.get("additional_fields") or {}

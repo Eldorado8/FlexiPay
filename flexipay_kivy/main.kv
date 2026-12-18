@@ -474,6 +474,16 @@
                         text: "SMS settings"
 
                 MDButton:
+                    style: "outlined"
+                    on_release: app.check_for_updates()
+
+                    MDButtonIcon:
+                        icon: "update"
+
+                    MDButtonText:
+                        text: "Check updates"
+
+                MDButton:
                     style: "text"
                     on_release: app.logout()
 

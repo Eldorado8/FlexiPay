@@ -170,6 +170,145 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(payment["sms_consent"])
         self.assertFalse(self.store.claim_sms(payment_id))
 
+    def test_select_all_payment_ids_respects_account_search_and_status(self):
+        first_id = self.store.record_payment(
+            {
+                "client_name": "Amina Client",
+                "phone_number": "+263771234567",
+                "account_number": "AMINA-1",
+                "amount_paid": "100.00",
+                "payment_date": "2026-12-11",
+                "transaction_reference": "FIRST",
+                "payment_method": "",
+                "sms_consent": False,
+                "additional_fields": {},
+            }
+        )
+        self.store.record_payment(
+            {
+                "client_name": "Brian Client",
+                "phone_number": "+263771234568",
+                "account_number": "BRIAN-1",
+                "amount_paid": "200.00",
+                "payment_date": "2026-12-11",
+                "transaction_reference": "SECOND",
+                "payment_method": "",
+                "sms_consent": False,
+                "additional_fields": {},
+            }
+        )
+        self.assertEqual(
+            self.store.list_payment_ids(search="amina", status_filter="pending"),
+            [first_id],
+        )
+
+    def test_delete_payments_is_account_scoped_and_keeps_contact(self):
+        payment_id = self.store.record_payment(
+            {
+                "client_name": "Amina Client",
+                "phone_number": "+263771234567",
+                "account_number": "AMINA-1",
+                "amount_paid": "100.00",
+                "payment_date": "2026-12-11",
+                "transaction_reference": "FIRST",
+                "payment_method": "",
+                "sms_consent": False,
+                "additional_fields": {},
+            }
+        )
+        self.store.logout()
+        self.store.create_user("seconduser", "second-password-123")
+        self.assertEqual(self.store.delete_payments([payment_id]), 0)
+        self.store.logout()
+        self.store.authenticate("testuser", "test-password-123")
+        self.assertEqual(self.store.delete_payments([payment_id]), 1)
+        self.assertEqual(self.store.counts()["payments"], 0)
+        self.assertEqual(self.store.count_clients("amina"), 1)
+
+    def test_named_batch_persists_exact_messages_and_contacts_after_payment_delete(self):
+        record = {
+            "client_name": "Batch Client",
+            "phone_number": "+263771234567",
+            "account_number": "BATCH-1",
+            "amount_paid": "25.00",
+            "payment_date": "2026-12-11",
+            "transaction_reference": "BATCH-TX",
+            "payment_method": "",
+            "sms_consent": True,
+            "additional_fields": {},
+        }
+        batch_id = self.store.create_named_sms_batch(
+            "December reminders",
+            "Hi $name, your balance is $amount.",
+            [record],
+            ["Hi Batch Client, your balance is USD 25.00."],
+        )
+        saved = self.store.get_named_sms_batch(batch_id)
+        self.assertEqual(saved["batch_name"], "December reminders")
+        self.assertEqual(
+            saved["items"][0]["message"],
+            "Hi Batch Client, your balance is USD 25.00.",
+        )
+        self.assertTrue(saved["items"][0]["current_sms_consent"])
+        self.assertEqual(self.store.count_clients("Batch Client"), 1)
+        self.assertEqual(
+            self.store.list_clients("batch")[0]["full_name"],
+            "Batch Client",
+        )
+        export_path = Path(self.tempdir.name) / "account.sql"
+        self.store.export_account_sql(export_path)
+        exported_sql = export_path.read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE named_sms_batches", exported_sql)
+        self.assertIn("Hi Batch Client, your balance is USD 25.00.", exported_sql)
+
+        self.assertEqual(
+            self.store.delete_payments([saved["items"][0]["source_payment_id"]]),
+            1,
+        )
+        saved_after_delete = self.store.get_named_sms_batch(batch_id)
+        self.assertEqual(saved_after_delete["items"][0]["phone_number"], "+263771234567")
+        self.assertEqual(
+            saved_after_delete["items"][0]["message"],
+            "Hi Batch Client, your balance is USD 25.00.",
+        )
+        self.assertTrue(self.store.delete_named_sms_batch(batch_id))
+        self.assertIsNone(self.store.get_named_sms_batch(batch_id))
+
+    def test_saved_batch_cannot_be_deleted_or_resent_without_current_consent(self):
+        record = {
+            "client_name": "Consent Client",
+            "phone_number": "+263771234567",
+            "account_number": "CONSENT-1",
+            "amount_paid": "25.00",
+            "payment_date": "2026-12-11",
+            "transaction_reference": "CONSENT-TX",
+            "payment_method": "",
+            "sms_consent": True,
+            "additional_fields": {},
+        }
+        batch_id = self.store.create_named_sms_batch(
+            "Consent reminders",
+            "Hi $name.",
+            [record],
+            ["Hi Consent Client."],
+        )
+        item = self.store.get_named_sms_batch(batch_id)["items"][0]
+        self.assertTrue(self.store.claim_named_sms_batch_item(batch_id, item["id"]))
+        self.assertFalse(self.store.delete_named_sms_batch(batch_id))
+        self.assertTrue(
+            self.store.update_named_sms_batch_item(
+                batch_id,
+                item["id"],
+                status="pending",
+            )
+        )
+        self.store.save_consent(item["client_id"], False)
+        self.assertFalse(self.store.claim_named_sms_batch_item(batch_id, item["id"]))
+        self.assertEqual(
+            self.store.get_named_sms_batch(batch_id)["items"][0]["message"],
+            "Hi Consent Client.",
+        )
+
     def test_resend_failure_preserves_sent_receipt(self):
         payment_id = self.store.record_payment(
             {

@@ -116,10 +116,45 @@ class FlexiStore:
                     notes TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS named_sms_batches (
+                    id INTEGER PRIMARY KEY,
+                    owner_user_id INTEGER NOT NULL REFERENCES app_users(id)
+                        ON DELETE CASCADE,
+                    batch_name TEXT NOT NULL,
+                    message_template TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS named_sms_batch_items (
+                    id INTEGER PRIMARY KEY,
+                    batch_id INTEGER NOT NULL REFERENCES named_sms_batches(id)
+                        ON DELETE CASCADE,
+                    client_id INTEGER NOT NULL REFERENCES clients(id),
+                    source_payment_id INTEGER NOT NULL,
+                    full_name TEXT NOT NULL,
+                    phone_number TEXT NOT NULL,
+                    account_number TEXT NOT NULL DEFAULT '',
+                    amount_paid TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'USD',
+                    payment_date TEXT NOT NULL,
+                    transaction_reference TEXT NOT NULL DEFAULT '',
+                    payment_method TEXT NOT NULL DEFAULT '',
+                    additional_fields TEXT NOT NULL DEFAULT '{}',
+                    sms_consent INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL,
+                    sms_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (sms_status IN ('pending', 'sending', 'sent', 'failed')),
+                    provider_message_id TEXT NOT NULL DEFAULT '',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    sms_sent_at TEXT
+                );
                 CREATE INDEX IF NOT EXISTS payments_created_at
                     ON payments(created_at DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS batch_campaigns_owner_created
                     ON batch_campaigns(owner_user_id, created_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS named_sms_batches_owner_created
+                    ON named_sms_batches(owner_user_id, created_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS named_sms_batch_items_batch
+                    ON named_sms_batch_items(batch_id, id);
                 """
             )
             client_columns = {
@@ -484,6 +519,309 @@ class FlexiStore:
                 params,
             ).fetchone()[0]
 
+    def list_payment_ids(self, search="", status_filter=""):
+        user_id = self._require_active_user()
+        where_sql, params = self._build_payment_filter(
+            user_id,
+            search=search,
+            status_filter=status_filter,
+        )
+        with self.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT p.id
+                FROM payments p
+                JOIN clients c ON c.id = p.client_id
+                WHERE {where_sql}
+                ORDER BY p.created_at DESC, p.id DESC
+                """,
+                params,
+            ).fetchall()
+        return [row["id"] for row in rows]
+
+    def delete_payments(self, payment_ids):
+        user_id = self._require_active_user()
+        ids = sorted({int(payment_id) for payment_id in payment_ids})
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self.connect() as connection:
+            sending = connection.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM payments p
+                JOIN clients c ON c.id = p.client_id
+                WHERE c.owner_user_id = ? AND p.id IN ({placeholders})
+                  AND p.sms_status = 'sending'
+                """,
+                (user_id, *ids),
+            ).fetchone()[0]
+            if sending:
+                raise ValueError(
+                    "Wait for selected SMS messages to finish before deleting records."
+                )
+            cursor = connection.execute(
+                f"""
+                DELETE FROM payments
+                WHERE id IN ({placeholders})
+                  AND EXISTS (
+                      SELECT 1 FROM clients c
+                      WHERE c.id = payments.client_id
+                        AND c.owner_user_id = ?
+                  )
+                """,
+                (*ids, user_id),
+            )
+            return cursor.rowcount
+
+    def list_clients(self, search="", limit=100, offset=0):
+        user_id = self._require_active_user()
+        clauses = ["c.owner_user_id = ?"]
+        params = [user_id]
+        search_clean = (search or "").strip()
+        if search_clean:
+            search_value = f"%{search_clean}%"
+            clauses.append(
+                "(c.full_name LIKE ? OR c.phone_number LIKE ? "
+                "OR c.account_number LIKE ?)"
+            )
+            params.extend((search_value, search_value, search_value))
+        with self.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT c.id, c.full_name, c.phone_number, c.account_number,
+                       c.sms_consent, c.consent_updated_at, c.created_at,
+                       COUNT(p.id) AS payment_count
+                FROM clients c
+                LEFT JOIN payments p ON p.client_id = c.id
+                WHERE {' AND '.join(clauses)}
+                GROUP BY c.id
+                ORDER BY c.full_name COLLATE NOCASE, c.id
+                LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def count_clients(self, search=""):
+        user_id = self._require_active_user()
+        clauses = ["owner_user_id = ?"]
+        params = [user_id]
+        search_clean = (search or "").strip()
+        if search_clean:
+            search_value = f"%{search_clean}%"
+            clauses.append(
+                "(full_name LIKE ? OR phone_number LIKE ? OR account_number LIKE ?)"
+            )
+            params.extend((search_value, search_value, search_value))
+        with self.connect() as connection:
+            return connection.execute(
+                f"SELECT COUNT(*) FROM clients WHERE {' AND '.join(clauses)}",
+                params,
+            ).fetchone()[0]
+
+    def create_named_sms_batch(self, batch_name, message_template, records, messages):
+        user_id = self._require_active_user()
+        batch_name = batch_name.strip()
+        if not batch_name or len(batch_name) > 200:
+            raise ValueError("Batch name must be between 1 and 200 characters.")
+        if len(message_template) > 2000:
+            raise ValueError("The SMS template must be 2,000 characters or fewer.")
+        if not records or len(records) != len(messages):
+            raise ValueError("A batch needs matching payment records and messages.")
+        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        with self.connect() as connection:
+            batch_cursor = connection.execute(
+                """
+                INSERT INTO named_sms_batches
+                    (owner_user_id, batch_name, message_template, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, batch_name, message_template, now_iso),
+            )
+            batch_id = batch_cursor.lastrowid
+            for record, message in zip(records, messages):
+                payment_id = self._insert_payment(connection, record, user_id)
+                payment = connection.execute(
+                    """
+                    SELECT p.client_id, c.full_name, c.phone_number, c.account_number
+                    FROM payments p
+                    JOIN clients c ON c.id = p.client_id
+                    WHERE p.id = ? AND c.owner_user_id = ?
+                    """,
+                    (payment_id, user_id),
+                ).fetchone()
+                if payment is None:
+                    raise RuntimeError("The imported batch payment could not be found.")
+                connection.execute(
+                    """
+                    INSERT INTO named_sms_batch_items (
+                        batch_id, client_id, source_payment_id, full_name,
+                        phone_number, account_number, amount_paid, currency,
+                        payment_date, transaction_reference, payment_method,
+                        additional_fields, sms_consent, message
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        batch_id,
+                        payment["client_id"],
+                        payment_id,
+                        payment["full_name"],
+                        payment["phone_number"],
+                        payment["account_number"],
+                        str(record["amount_paid"]),
+                        str(record["payment_date"]),
+                        record.get("transaction_reference", ""),
+                        record.get("payment_method", ""),
+                        json.dumps(
+                            record.get("additional_fields", {}),
+                            ensure_ascii=False,
+                        ),
+                        int(bool(record.get("sms_consent"))),
+                        message,
+                    ),
+                )
+        return batch_id
+
+    def list_named_sms_batches(self, limit=100):
+        user_id = self._require_active_user()
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT b.id, b.batch_name, b.message_template, b.created_at,
+                       COUNT(i.id) AS recipient_count,
+                       SUM(CASE WHEN i.sms_status = 'sent' THEN 1 ELSE 0 END)
+                           AS sent_count,
+                       SUM(CASE WHEN i.sms_status = 'failed' THEN 1 ELSE 0 END)
+                           AS failed_count
+                FROM named_sms_batches b
+                LEFT JOIN named_sms_batch_items i ON i.batch_id = b.id
+                WHERE b.owner_user_id = ?
+                GROUP BY b.id
+                ORDER BY b.created_at DESC, b.id DESC
+                LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_named_sms_batch(self, batch_id):
+        user_id = self._require_active_user()
+        with self.connect() as connection:
+            batch = connection.execute(
+                """
+                SELECT id, batch_name, message_template, created_at
+                FROM named_sms_batches
+                WHERE id = ? AND owner_user_id = ?
+                """,
+                (batch_id, user_id),
+            ).fetchone()
+            if batch is None:
+                return None
+            items = connection.execute(
+                """
+                SELECT i.*, c.sms_consent AS current_sms_consent
+                FROM named_sms_batch_items i
+                JOIN named_sms_batches b ON b.id = i.batch_id
+                JOIN clients c ON c.id = i.client_id
+                WHERE i.batch_id = ? AND b.owner_user_id = ?
+                ORDER BY i.id
+                """,
+                (batch_id, user_id),
+            ).fetchall()
+        result = dict(batch)
+        result["items"] = []
+        for row in items:
+            item = dict(row)
+            item["additional_fields"] = json.loads(item["additional_fields"])
+            item["sms_consent"] = bool(item["sms_consent"])
+            item["current_sms_consent"] = bool(item["current_sms_consent"])
+            result["items"].append(item)
+        return result
+
+    def update_named_sms_batch_item(
+        self,
+        batch_id,
+        item_id,
+        *,
+        status,
+        provider_message_id="",
+        error="",
+    ):
+        user_id = self._require_active_user()
+        if status not in {"pending", "sending", "sent", "failed"}:
+            raise ValueError("Invalid named batch message status.")
+        sent_at = (
+            datetime.now().astimezone().isoformat(timespec="seconds")
+            if status == "sent"
+            else None
+        )
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE named_sms_batch_items
+                SET sms_status = ?,
+                    provider_message_id = COALESCE(NULLIF(?, ''), provider_message_id),
+                    last_error = ?,
+                    sms_sent_at = COALESCE(?, sms_sent_at)
+                WHERE id = ? AND batch_id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM named_sms_batches b
+                      WHERE b.id = named_sms_batch_items.batch_id
+                        AND b.owner_user_id = ?
+                  )
+                """,
+                (
+                    status,
+                    provider_message_id[:255],
+                    str(error)[:500],
+                    sent_at,
+                    item_id,
+                    batch_id,
+                    user_id,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def claim_named_sms_batch_item(self, batch_id, item_id):
+        user_id = self._require_active_user()
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE named_sms_batch_items
+                SET sms_status = 'sending', last_error = ''
+                WHERE id = ? AND batch_id = ? AND sms_status <> 'sending'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM named_sms_batches b
+                      JOIN clients c ON c.id = named_sms_batch_items.client_id
+                      WHERE b.id = named_sms_batch_items.batch_id
+                        AND b.owner_user_id = ?
+                        AND c.owner_user_id = ?
+                        AND c.sms_consent = 1
+                  )
+                """,
+                (item_id, batch_id, user_id, user_id),
+            )
+            return cursor.rowcount == 1
+
+    def delete_named_sms_batch(self, batch_id):
+        user_id = self._require_active_user()
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM named_sms_batches
+                WHERE id = ? AND owner_user_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM named_sms_batch_items
+                      WHERE batch_id = named_sms_batches.id
+                        AND sms_status = 'sending'
+                  )
+                """,
+                (batch_id, user_id),
+            )
+            return cursor.rowcount == 1
+
     def list_batch_payments(self, *, search="", status_filter="", payment_ids=None):
         user_id = self._require_active_user()
         where_sql, params = self._build_payment_filter(
@@ -630,6 +968,33 @@ class FlexiStore:
             "notes",
             "created_at",
         )
+        named_batch_columns = (
+            "id",
+            "batch_name",
+            "message_template",
+            "created_at",
+        )
+        named_batch_item_columns = (
+            "id",
+            "batch_id",
+            "client_id",
+            "source_payment_id",
+            "full_name",
+            "phone_number",
+            "account_number",
+            "amount_paid",
+            "currency",
+            "payment_date",
+            "transaction_reference",
+            "payment_method",
+            "additional_fields",
+            "sms_consent",
+            "message",
+            "sms_status",
+            "provider_message_id",
+            "last_error",
+            "sms_sent_at",
+        )
         with self.connect() as connection:
             clients = connection.execute(
                 f"SELECT {', '.join(client_columns)} FROM clients "
@@ -649,6 +1014,21 @@ class FlexiStore:
             campaigns = connection.execute(
                 f"SELECT {', '.join(campaign_columns)} FROM batch_campaigns "
                 "WHERE owner_user_id = ? ORDER BY id",
+                (user_id,),
+            ).fetchall()
+            named_batches = connection.execute(
+                f"SELECT {', '.join(named_batch_columns)} FROM named_sms_batches "
+                "WHERE owner_user_id = ? ORDER BY id",
+                (user_id,),
+            ).fetchall()
+            named_batch_items = connection.execute(
+                f"""
+                SELECT {', '.join(f'i.{column}' for column in named_batch_item_columns)}
+                FROM named_sms_batch_items i
+                JOIN named_sms_batches b ON b.id = i.batch_id
+                WHERE b.owner_user_id = ?
+                ORDER BY i.id
+                """,
                 (user_id,),
             ).fetchall()
 
@@ -699,11 +1079,45 @@ class FlexiStore:
                 created_at TEXT NOT NULL
             );
             """.strip(),
+            """
+            CREATE TABLE named_sms_batches (
+                id INTEGER PRIMARY KEY,
+                batch_name TEXT NOT NULL,
+                message_template TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """.strip(),
+            """
+            CREATE TABLE named_sms_batch_items (
+                id INTEGER PRIMARY KEY,
+                batch_id INTEGER NOT NULL REFERENCES named_sms_batches(id)
+                    ON DELETE CASCADE,
+                client_id INTEGER NOT NULL REFERENCES clients(id),
+                source_payment_id INTEGER NOT NULL,
+                full_name TEXT NOT NULL,
+                phone_number TEXT NOT NULL,
+                account_number TEXT NOT NULL DEFAULT '',
+                amount_paid TEXT NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'USD',
+                payment_date TEXT NOT NULL,
+                transaction_reference TEXT NOT NULL DEFAULT '',
+                payment_method TEXT NOT NULL DEFAULT '',
+                additional_fields TEXT NOT NULL DEFAULT '{}',
+                sms_consent INTEGER NOT NULL DEFAULT 0,
+                message TEXT NOT NULL,
+                sms_status TEXT NOT NULL DEFAULT 'pending',
+                provider_message_id TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                sms_sent_at TEXT
+            );
+            """.strip(),
         ]
         for table, columns, rows in (
             ("clients", client_columns, clients),
             ("payments", payment_columns, payments),
             ("batch_campaigns", campaign_columns, campaigns),
+            ("named_sms_batches", named_batch_columns, named_batches),
+            ("named_sms_batch_items", named_batch_item_columns, named_batch_items),
         ):
             for row in rows:
                 values = ", ".join(

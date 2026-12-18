@@ -43,6 +43,17 @@ package a real token with the app.
 - Import UTF-8 CSV files after validating all rows, using the Windows file
   picker or by dragging a `.csv` onto the app window.
 - Search and page through local payment records.
+- Select all payment records matching the current search and status filter,
+  then delete selected payment records after confirmation. Contact details and
+  saved batch snapshots are kept.
+- Search all account contacts from the **Clients** navigation item, including
+  contacts imported from named-batch CSV files.
+- Create named SMS batches from payment CSV files. Each batch saves its
+  recipients and rendered messages for later inspection or exact-message resend;
+  batch deletion does not delete the imported payments or contacts. Current SMS
+  consent is checked again before each saved-batch message is sent.
+- Show a startup screen while the local database, saved sign-in, and SMSPoP
+  settings are checked in the background.
 - Keep the dashboard open in the Windows system tray when closing its window;
   use the tray menu to reopen the app or exit it.
 - Optionally remember a local sign-in for 24 hours; signing out revokes it.

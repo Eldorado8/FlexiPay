@@ -49,12 +49,15 @@ from kivymd.uix.textfield import (
 
 from .csv_import import CsvImportError, parse_csv, write_csv_template
 from .sms_pop import (
+    BatchItem,
+    BatchPlan,
     DEFAULT_TEMPLATE,
     SmsPopAuthError,
     SmsPopError,
     clear_saved_sms_pop_credentials,
     format_phone_number_for_display,
     load_sms_pop_config,
+    normalize_zimbabwe_number,
     prepare_batch_plan,
     render_receipt,
     save_sms_pop_credentials,
@@ -122,6 +125,12 @@ class FlexiPayScreenManager(ScreenManager):
     pass
 
 
+class StartupScreen(MDScreen):
+    message = StringProperty("Preparing Flexi Pay...")
+    error = StringProperty("")
+    progress = NumericProperty(8)
+
+
 class CenteredIcon(MDRelativeLayout):
     icon = StringProperty("")
     icon_color = ListProperty(COLORS["muted"])
@@ -131,6 +140,11 @@ class CenteredIcon(MDRelativeLayout):
 class PaymentRow(MDCard):
     payment = DictProperty({})
     selected = BooleanProperty(False)
+    app_ref = ObjectProperty(None)
+
+
+class ContactRow(MDCard):
+    contact = DictProperty({})
     app_ref = ObjectProperty(None)
 
 
@@ -169,14 +183,16 @@ class FlexiPayApp(MDApp):
         self.icon = str(APP_PACKAGE_DIRECTORY / "assets" / "flexipay_window_icon.png")
         Builder.load_file(str(APP_PACKAGE_DIRECTORY / "main.kv"))
 
-        self.store = FlexiStore()
+        self.store = None
         self.config = None
         self.config_error = ""
-        self.template = self._load_template()
+        self.template = DEFAULT_TEMPLATE
         self.page = 0
         self.page_size = 50
         self.search_text = ""
         self.status_filter = ""
+        self.contacts_page = 0
+        self.contacts_page_size = 100
         self.selected_payment_ids = set()
         self.current_page_ids = []
         self._search_trigger = Clock.create_trigger(self._refresh_search, 0.3)
@@ -187,16 +203,157 @@ class FlexiPayApp(MDApp):
         self.root_manager = FlexiPayScreenManager()
         self.auth_widget = self.root_manager.get_screen("auth")
         self.root_widget = self.root_manager.get_screen("dashboard")
-        self.auth_widget.auth_mode = (
-            "signup" if not self.store.has_users() else "login"
+        self.loading_widget = self.root_manager.get_screen("loading")
+        self._startup_in_progress = False
+        self.root_manager.current = "loading"
+        self._startup_progress = 8
+        self._startup_progress_event = Clock.schedule_interval(
+            self._advance_startup_progress,
+            0.06,
         )
-        self.auth_widget.has_users = self.store.has_users()
-        self._load_sms_config()
-        self._restore_remembered_session()
+        Clock.schedule_once(self._start_background_initialization, 0)
         if getattr(sys, "frozen", False):
-            self._update_status = "Checking for updates..."
-            Clock.schedule_once(self._check_for_updates, 8)
+            Clock.schedule_once(self._schedule_startup_update_check, 0)
         return self.root_manager
+
+    def _advance_startup_progress(self, _dt):
+        self._startup_progress = (
+            8 if self._startup_progress >= 94 else self._startup_progress + 1
+        )
+        self.loading_widget.progress = self._startup_progress
+
+    def _schedule_startup_update_check(self, *_):
+        Clock.schedule_once(self._check_for_updates, 8)
+
+    def _start_background_initialization(self, *_):
+        if self._startup_in_progress:
+            return
+        self._startup_in_progress = True
+        self.loading_widget.message = "Checking local data and account settings..."
+        self.loading_widget.error = ""
+
+        def initialize():
+            try:
+                store = FlexiStore()
+                has_users = store.has_users()
+                template = self._load_template()
+                try:
+                    config = load_sms_pop_config(
+                        credentials_path=self.sms_pop_credentials_path
+                    )
+                    config_error = ""
+                except SmsPopError as error:
+                    config = None
+                    config_error = str(error)
+
+                remembered_token = None
+                remembered_user = None
+                remembered_error = ""
+                try:
+                    remembered_token = (
+                        self.remembered_session_path.read_text(
+                            encoding="utf-8"
+                        ).strip()
+                    )
+                except FileNotFoundError:
+                    pass
+                except (OSError, UnicodeDecodeError) as error:
+                    remembered_error = (
+                        f"Remembered sign-in could not be read: {error}"
+                    )
+                if remembered_token:
+                    try:
+                        remembered_user = store.authenticate_remembered_session(
+                            remembered_token
+                        )
+                    except sqlite3.Error as error:
+                        remembered_error = (
+                            f"Remembered sign-in could not be checked: {error}"
+                        )
+                        remembered_user = None
+                    if remembered_user is None and not remembered_error:
+                        try:
+                            self.remembered_session_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as error:
+                            remembered_error = (
+                                "Remembered sign-in expired, but its local token "
+                                f"could not be removed: {error}"
+                            )
+                        else:
+                            remembered_token = None
+                            remembered_error = (
+                                "Remembered sign-in expired. Please sign in again."
+                            )
+                Clock.schedule_once(
+                    lambda *_: self._finish_startup(
+                        store,
+                        has_users,
+                        template,
+                        config,
+                        config_error,
+                        remembered_token,
+                        remembered_user,
+                        remembered_error,
+                    ),
+                    0,
+                )
+            except Exception as error:
+                Clock.schedule_once(
+                    lambda *_, detail=str(error): self._startup_failed(detail),
+                    0,
+                )
+
+        threading.Thread(
+            target=initialize,
+            name="FlexiPayStartup",
+            daemon=True,
+        ).start()
+
+    def _finish_startup(
+        self,
+        store,
+        has_users,
+        template,
+        config,
+        config_error,
+        remembered_token,
+        remembered_user,
+        remembered_error,
+    ):
+        self._startup_in_progress = False
+        if self._startup_progress_event is not None:
+            self._startup_progress_event.cancel()
+            self._startup_progress_event = None
+        self.store = store
+        self.template = template
+        self.config = config
+        self.config_error = config_error
+        self.auth_widget.auth_mode = "signup" if not has_users else "login"
+        self.auth_widget.has_users = has_users
+        if remembered_error:
+            self.auth_widget.message = remembered_error
+            self.auth_widget.message_color = COLORS["orange"]
+        if remembered_user:
+            self._remembered_token = remembered_token
+            self._activate_user(
+                remembered_user,
+                expires_at=remembered_user["expires_at"],
+            )
+        else:
+            self.root_manager.current = "auth"
+
+    def _startup_failed(self, error):
+        self._startup_in_progress = False
+        if self._startup_progress_event is not None:
+            self._startup_progress_event.cancel()
+            self._startup_progress_event = None
+        self.loading_widget.message = "Flexi Pay could not finish starting."
+        self.loading_widget.error = str(error)
+
+    def retry_startup(self):
+        self._start_background_initialization()
 
     @property
     def remembered_session_path(self):
@@ -344,7 +501,11 @@ class FlexiPayApp(MDApp):
         return True
 
     def _on_window_close(self, *_):
-        if self._exit_requested or not self.store.is_authenticated:
+        if (
+            self._exit_requested
+            or self.store is None
+            or not self.store.is_authenticated
+        ):
             return False
         if not self._ensure_tray_icon():
             self._show_message(
@@ -648,9 +809,8 @@ class FlexiPayApp(MDApp):
             self.set_status_filter("pending")
             ids.payments_scroll.scroll_y = 1
         elif section == "clients":
-            self.set_status_filter("")
-            ids.payment_form_scroll.scroll_y = 1
-            ids.client_name.focus = True
+            self.contacts_page = 0
+            self.refresh_contacts()
         else:
             self._show_account_dialog()
 
@@ -873,6 +1033,14 @@ class FlexiPayApp(MDApp):
             f"Showing {len(self.current_page_ids)} of {total_matching} payment record(s){selected_note}"
         )
 
+    def select_all_matching_payments(self):
+        matching_ids = self.store.list_payment_ids(
+            self.search_text,
+            status_filter=self.status_filter,
+        )
+        self.selected_payment_ids.update(matching_ids)
+        self.refresh_payments()
+
     def select_page_payments(self):
         if not self.current_page_ids:
             return
@@ -885,12 +1053,108 @@ class FlexiPayApp(MDApp):
         self.selected_payment_ids.clear()
         self.refresh_payments()
 
+    def delete_selected_payments(self):
+        selected_ids = set(self.selected_payment_ids)
+        if not selected_ids:
+            return
+        self._confirm(
+            "Delete selected payment records",
+            (
+                f"Permanently delete {len(selected_ids)} selected payment record(s)? "
+                "Client contact details and saved batch snapshots will be kept."
+            ),
+            lambda: self._delete_selected_payments(selected_ids),
+            accept_text="Delete",
+        )
+
+    def _delete_selected_payments(self, selected_ids):
+        try:
+            deleted_count = self.store.delete_payments(selected_ids)
+        except (sqlite3.Error, ValueError) as error:
+            self._show_message("Could not delete records", str(error))
+            return
+        self.selected_payment_ids.difference_update(selected_ids)
+        self.page = 0
+        self.refresh_payments()
+        self._show_message(
+            "Records deleted",
+            f"Deleted {deleted_count} payment record(s).",
+        )
+
     def search_payments(self, _text):
         self.page = 0
         self._search_trigger()
 
     def _refresh_search(self, *_):
         self.refresh_payments()
+
+    def search_contacts(self, _text):
+        self.contacts_page = 0
+        self.refresh_contacts()
+
+    def refresh_contacts(self):
+        if not hasattr(self, "root_widget") or not self.store:
+            return
+        ids = self.root_widget.ids
+        query = ids.contacts_search.text.strip()
+        total = self.store.count_clients(query)
+        offset = self.contacts_page * self.contacts_page_size
+        contacts = self.store.list_clients(
+            query,
+            limit=self.contacts_page_size,
+            offset=offset,
+        )
+        contact_list = ids.contacts_list
+        contact_list.clear_widgets()
+        for contact in contacts:
+            contact["display_phone_number"] = format_phone_number_for_display(
+                contact.get("phone_number")
+            )
+            contact_list.add_widget(ContactRow(contact=contact, app_ref=self))
+        total_pages = max(1, (total + self.contacts_page_size - 1) // self.contacts_page_size)
+        ids.contacts_page_note.text = (
+            f"{len(contacts)} of {total} contact(s) | "
+            f"Page {self.contacts_page + 1} of {total_pages}"
+        )
+        ids.contacts_previous.disabled = self.contacts_page == 0
+        ids.contacts_next.disabled = self.contacts_page + 1 >= total_pages
+
+    def change_contacts_page(self, amount):
+        next_page = self.contacts_page + amount
+        if next_page < 0:
+            return
+        total = self.store.count_clients(
+            self.root_widget.ids.contacts_search.text.strip()
+        )
+        total_pages = max(1, (total + self.contacts_page_size - 1) // self.contacts_page_size)
+        if next_page >= total_pages:
+            return
+        self.contacts_page = next_page
+        self.refresh_contacts()
+
+    def toggle_contact_consent(self, contact):
+        new_consent = not bool(contact.get("sms_consent"))
+        prompt = (
+            "Record that this client has agreed to SMS notifications?"
+            if new_consent
+            else "Revoke SMS consent? Future messages will be blocked."
+        )
+
+        def save_consent():
+            try:
+                self.store.save_consent(contact["id"], new_consent)
+            except sqlite3.Error as error:
+                self._show_message("Could not update SMS consent", str(error))
+                return
+            self.refresh_contacts()
+            self.refresh_payments()
+
+        self._confirm(
+            "Update SMS consent",
+            prompt,
+            save_consent,
+            accept_text="Confirm",
+        )
 
     def change_page(self, amount):
         new_page = self.page + amount
@@ -1370,6 +1634,450 @@ class FlexiPayApp(MDApp):
         self.refresh_payments()
         self._show_message("CSV imported", f"Imported {len(records)} payment record(s).")
 
+    def show_create_named_batch_dialog(self):
+        state = {"records": None, "path": ""}
+        name_field = MDTextField(
+            MDTextFieldHintText(text="Batch name"),
+            mode="outlined",
+            multiline=False,
+            size_hint_y=None,
+            height=dp(56),
+        )
+        message_field = MDTextField(
+            MDTextFieldHintText(
+                text="Message template ($name, $amount, $payment_date, ...)"
+            ),
+            mode="outlined",
+            text=self.template,
+            multiline=True,
+            size_hint_y=None,
+            height=dp(150),
+        )
+        file_label = MDLabel(
+            text="No CSV selected",
+            theme_text_color="Secondary",
+            size_hint_y=None,
+            height=dp(30),
+            max_lines=1,
+            shorten=True,
+        )
+        error_label = MDLabel(
+            text="",
+            theme_text_color="Custom",
+            text_color=COLORS["red"],
+            size_hint_y=None,
+            height=dp(44),
+        )
+        choose_button = MDButton(
+            MDButtonText(text="Choose CSV"),
+            style="outlined",
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(128),
+        )
+        content = MDDialogContentContainer(
+            name_field,
+            message_field,
+            choose_button,
+            file_label,
+            error_label,
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(360),
+            spacing=dp(8),
+            padding=(dp(24), dp(8), dp(24), dp(8)),
+        )
+        dialog = None
+
+        def choose_csv(*_):
+            try:
+                import tkinter
+                from tkinter import filedialog
+            except ImportError as error:
+                error_label.text = f"File picker unavailable: {error}"
+                return
+
+            root = None
+            try:
+                root = tkinter.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                selected_path = filedialog.askopenfilename(
+                    title="Select CSV for named SMS batch",
+                    initialdir=str(Path.home()),
+                    filetypes=[("CSV files", "*.csv")],
+                )
+            except tkinter.TclError as error:
+                error_label.text = f"Could not open file picker: {error}"
+                return
+            finally:
+                if root is not None:
+                    root.destroy()
+            if not selected_path:
+                return
+            try:
+                records = parse_csv(selected_path)
+            except (CsvImportError, OSError) as error:
+                state["records"] = None
+                state["path"] = ""
+                file_label.text = "No CSV selected"
+                error_label.text = str(error)
+                return
+            state["records"] = records
+            state["path"] = selected_path
+            file_label.text = (
+                f"{Path(selected_path).name} — {len(records)} contact/payment row(s)"
+            )
+            error_label.text = ""
+
+        choose_button.bind(on_release=choose_csv)
+        cancel_button = MDButton(
+            MDButtonText(text="Cancel"),
+            style="text",
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(88),
+        )
+        cancel_button.bind(on_release=lambda *_: dialog.dismiss())
+        create_button = MDButton(
+            MDButtonText(text="Create batch"),
+            style="filled",
+            theme_bg_color="Custom",
+            md_bg_color=COLORS["navy"],
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(132),
+        )
+
+        def create_batch(*_):
+            records = state["records"]
+            if not name_field.text.strip():
+                error_label.text = "Enter a name for this batch."
+                return
+            if not records:
+                error_label.text = "Choose a valid CSV file first."
+                return
+            if len(message_field.text) > 2000:
+                error_label.text = "The SMS template must be 2,000 characters or fewer."
+                return
+            messages = []
+            try:
+                for record in records:
+                    message_payment = {
+                        "full_name": record["client_name"],
+                        "phone_number": record["phone_number"],
+                        "account_number": record["account_number"],
+                        "amount_paid": record["amount_paid"],
+                        "currency": "USD",
+                        "payment_date": str(record["payment_date"]),
+                        "transaction_reference": record["transaction_reference"],
+                        "payment_method": record["payment_method"],
+                        "additional_fields": record["additional_fields"],
+                    }
+                    messages.append(
+                        render_receipt(message_payment, message_field.text)
+                    )
+                batch_id = self.store.create_named_sms_batch(
+                    name_field.text,
+                    message_field.text,
+                    records,
+                    messages,
+                )
+            except (CsvImportError, OSError, ValueError, sqlite3.Error, SmsPopError) as error:
+                error_label.text = f"Batch was not created: {error}"
+                return
+            dialog.dismiss()
+            self.page = 0
+            self.refresh_payments()
+            self.refresh_contacts()
+            self._show_message(
+                "Batch saved",
+                f"Saved {len(records)} recipients as “{name_field.text.strip()}”. "
+                "Their contacts are searchable in All contacts. Open Saved batches "
+                f"to inspect, send, or resend this exact batch (ID {batch_id}).",
+            )
+
+        create_button.bind(on_release=create_batch)
+        dialog = MDDialog(
+            MDDialogHeadlineText(text="Create named SMS batch"),
+            MDDialogSupportingText(
+                text=(
+                    "Upload a payment CSV. Each row is saved as a payment and a "
+                    "searchable contact, and its rendered message is kept for resend. "
+                    "Only rows with recorded SMS consent can be sent."
+                )
+            ),
+            content,
+            MDDialogButtonContainer(
+                Widget(),
+                cancel_button,
+                create_button,
+                spacing=dp(8),
+            ),
+        )
+        dialog.open()
+
+    def show_named_sms_batches(self):
+        try:
+            batches = self.store.list_named_sms_batches()
+        except sqlite3.Error as error:
+            self._show_message("Could not load saved batches", str(error))
+            return
+        rows = MDBoxLayout(
+            orientation="vertical",
+            spacing=dp(8),
+            size_hint_y=None,
+        )
+        rows.bind(minimum_height=rows.setter("height"))
+        for batch in batches:
+            row = MDCard(
+                style="outlined",
+                theme_bg_color="Custom",
+                md_bg_color=(1, 1, 1, 1),
+                theme_line_color="Custom",
+                line_color=(0.710, 0.718, 0.800, 1),
+                size_hint_y=None,
+                height=dp(86),
+                padding=dp(8),
+                spacing=dp(6),
+            )
+            details = MDBoxLayout(orientation="vertical", spacing=dp(2))
+            details.add_widget(
+                MDLabel(
+                    text=batch["batch_name"],
+                    bold=True,
+                    max_lines=1,
+                    shorten=True,
+                )
+            )
+            details.add_widget(
+                MDLabel(
+                    text=(
+                        f"{batch['recipient_count']} recipients | "
+                        f"Sent: {batch['sent_count'] or 0} | "
+                        f"Failed: {batch['failed_count'] or 0}\n"
+                        f"Created: {batch['created_at']}"
+                    ),
+                    theme_text_color="Secondary",
+                    font_size="11sp",
+                    max_lines=2,
+                )
+            )
+            row.add_widget(details)
+            for label, callback, width in (
+                (
+                    "Details",
+                    lambda batch_id=batch["id"]: self.show_named_batch_details(
+                        batch_id
+                    ),
+                    dp(76),
+                ),
+                (
+                    "Send again",
+                    lambda batch_id=batch["id"]: self.send_named_sms_batch(
+                        batch_id
+                    ),
+                    dp(102),
+                ),
+                (
+                    "Delete",
+                    lambda batch_id=batch["id"]: self.confirm_delete_named_batch(
+                        batch_id
+                    ),
+                    dp(74),
+                ),
+            ):
+                action = MDButton(
+                    MDButtonText(text=label),
+                    style="outlined" if label == "Delete" else "text",
+                    theme_width="Custom",
+                    size_hint_x=None,
+                    width=width,
+                )
+                action.bind(
+                    on_release=lambda *_args, fn=callback: (
+                        dialog.dismiss(),
+                        fn(),
+                    )
+                )
+                row.add_widget(action)
+            rows.add_widget(row)
+        if not batches:
+            rows.add_widget(
+                MDLabel(
+                    text="No named batches yet. Choose Create batch to upload a CSV.",
+                    size_hint_y=None,
+                    height=dp(54),
+                )
+            )
+        scroll = MDScrollView(do_scroll_x=False)
+        scroll.add_widget(rows)
+        container = MDDialogContentContainer(
+            scroll,
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(480),
+        )
+        close_button = MDButton(
+            MDButtonText(text="Close"),
+            style="text",
+            theme_width="Custom",
+            size_hint_x=None,
+            width=dp(84),
+        )
+        dialog = MDDialog(
+            MDDialogHeadlineText(text="Saved batches"),
+            MDDialogSupportingText(
+                text="Saved recipient details and message snapshots stay available "
+                "until you delete a batch."
+            ),
+            container,
+            MDDialogButtonContainer(Widget(), close_button),
+        )
+        self._named_batches_dialog = dialog
+        close_button.bind(on_release=lambda *_: dialog.dismiss())
+        dialog.open()
+
+    def show_named_batch_details(self, batch_id):
+        try:
+            batch = self.store.get_named_sms_batch(batch_id)
+        except sqlite3.Error as error:
+            self._show_message("Could not load batch details", str(error))
+            return
+        if batch is None:
+            self._show_message("Batch not found", "This saved batch is unavailable.")
+            return
+        details = [
+            f"{batch['batch_name']} — {len(batch['items'])} recipient(s)",
+            "",
+        ]
+        for item in batch["items"][:100]:
+            details.append(
+                f"{item['full_name']} | {item['phone_number']} | "
+                f"{'Consent recorded' if item['current_sms_consent'] else 'No current consent'} | "
+                f"{item['sms_status']}"
+            )
+            details.append(f"Message: {item['message']}")
+            details.append("")
+        if len(batch["items"]) > 100:
+            details.append(
+                f"Showing the first 100 of {len(batch['items'])} saved recipients."
+            )
+        self._show_message("Saved batch details", "\n".join(details))
+
+    def confirm_delete_named_batch(self, batch_id):
+        try:
+            batch = self.store.get_named_sms_batch(batch_id)
+        except sqlite3.Error as error:
+            self._show_message("Could not load batch details", str(error))
+            return
+        if batch is None:
+            self._show_message("Batch not found", "This saved batch is unavailable.")
+            return
+        self._confirm(
+            "Delete saved batch",
+            (
+                f"Delete “{batch['batch_name']}” and its saved recipient/message "
+                "snapshots? The imported payment records and contacts will remain."
+            ),
+            lambda: self._delete_named_batch(batch_id, batch["batch_name"]),
+            accept_text="Delete",
+        )
+
+    def _delete_named_batch(self, batch_id, batch_name):
+        try:
+            deleted = self.store.delete_named_sms_batch(batch_id)
+        except sqlite3.Error as error:
+            self._show_message("Could not delete batch", str(error))
+            return
+        if deleted:
+            self._show_message("Batch deleted", f"Deleted “{batch_name}”.")
+        else:
+            self._show_message(
+                "Could not delete batch",
+                "The batch may be sending right now, or it is no longer available.",
+            )
+
+    def send_named_sms_batch(self, batch_id):
+        if self._batch_running:
+            self._show_message(
+                "Batch already running",
+                "Wait for the current batch send to finish before starting another.",
+            )
+            return
+        try:
+            batch = self.store.get_named_sms_batch(batch_id)
+        except sqlite3.Error as error:
+            self._show_message("Could not load saved batch", str(error))
+            return
+        if batch is None:
+            self._show_message("Batch not found", "This saved batch is unavailable.")
+            return
+        if not self.config:
+            self._load_sms_config()
+        if not self.config:
+            self._show_message("SMSPoP not configured", self.config_error)
+            return
+
+        eligible = []
+        skipped_consent = 0
+        skipped_phone = 0
+        errors = []
+        for item in batch["items"]:
+            if not item["current_sms_consent"]:
+                skipped_consent += 1
+                continue
+            try:
+                phone_digits = normalize_zimbabwe_number(item["phone_number"])
+            except SmsPopError as error:
+                skipped_phone += 1
+                if len(errors) < 5:
+                    errors.append(f"{item['full_name']}: {error}")
+                continue
+            item["named_batch_item_id"] = item["id"]
+            eligible.append(
+                BatchItem(
+                    payment=item,
+                    phone_digits=phone_digits,
+                    message=item["message"],
+                )
+            )
+        if not eligible:
+            self._show_message(
+                "No eligible recipients",
+                f"No recipients in “{batch['batch_name']}” currently have consent "
+                f"and supported numbers. No consent: {skipped_consent}; "
+                f"invalid/unsupported number: {skipped_phone}.",
+            )
+            return
+        plan = BatchPlan(
+            eligible=eligible,
+            skipped_no_consent=skipped_consent,
+            skipped_already_sent=0,
+            skipped_sending=0,
+            skipped_invalid_phone=skipped_phone,
+            skipped_template_error=0,
+            skipped_duplicate_phone=0,
+            errors=errors,
+        )
+        self._confirm(
+            "Send saved batch",
+            (
+                f"Send the saved messages for “{batch['batch_name']}” to "
+                f"{len(eligible)} currently-consenting recipient(s)? This resends "
+                "the exact saved messages and may use SMSPoP credits."
+            ),
+            lambda: self._start_batch_send(
+                plan=plan,
+                mode="custom",
+                campaign_name=batch["batch_name"],
+                template_used=batch["message_template"],
+                include_sent=True,
+                named_batch_id=batch_id,
+            ),
+            accept_text=f"Send {len(eligible)}",
+        )
+
     def open_batch_sms_dialog(self):
         if self._batch_running:
             if self._batch_progress_dialog is not None:
@@ -1755,6 +2463,7 @@ class FlexiPayApp(MDApp):
         campaign_name,
         template_used,
         include_sent,
+        named_batch_id=None,
     ):
         total = len(plan.eligible)
         cancel_event = threading.Event()
@@ -1824,6 +2533,22 @@ class FlexiPayApp(MDApp):
                         runtime_skipped += 1
                         continue
                     self._sending_ids.add(payment_id)
+                elif named_batch_id is not None:
+                    try:
+                        claimed = self.store.claim_named_sms_batch_item(
+                            named_batch_id,
+                            payment["named_batch_item_id"],
+                        )
+                    except sqlite3.Error as error:
+                        failed_count += 1
+                        error_notes.append(
+                            f"{payment['full_name']}: could not claim saved recipient: "
+                            f"{error}"
+                        )
+                        continue
+                    if not claimed:
+                        runtime_skipped += 1
+                        continue
 
                 item_campaign = (
                     f"Flexi Pay receipt {payment_id}"
@@ -1840,6 +2565,19 @@ class FlexiPayApp(MDApp):
                 except SmsPopAuthError as error:
                     if mode == "receipt":
                         self.store.fail_sms(payment_id, error, resend=is_resend)
+                    if named_batch_id is not None:
+                        try:
+                            self.store.update_named_sms_batch_item(
+                                named_batch_id,
+                                payment["named_batch_item_id"],
+                                status="failed",
+                                error=str(error),
+                            )
+                        except sqlite3.Error as save_error:
+                            error_notes.append(
+                                f"{payment['full_name']}: could not save batch "
+                                f"result: {save_error}"
+                            )
                     failed_count += 1
                     error_notes.append(f"Stopped on auth error: {error}")
                     aborted_auth = True
@@ -1848,6 +2586,19 @@ class FlexiPayApp(MDApp):
                 except SmsPopError as error:
                     if mode == "receipt":
                         self.store.fail_sms(payment_id, error, resend=is_resend)
+                    if named_batch_id is not None:
+                        try:
+                            self.store.update_named_sms_batch_item(
+                                named_batch_id,
+                                payment["named_batch_item_id"],
+                                status="failed",
+                                error=str(error),
+                            )
+                        except sqlite3.Error as save_error:
+                            error_notes.append(
+                                f"{payment['full_name']}: could not save batch "
+                                f"result: {save_error}"
+                            )
                     failed_count += 1
                     if len(error_notes) < 8:
                         error_notes.append(f"{payment['full_name']}: {error}")
@@ -1858,8 +2609,22 @@ class FlexiPayApp(MDApp):
                             result.message,
                             result.message_id,
                         )
+                    if named_batch_id is not None:
+                        try:
+                            self.store.update_named_sms_batch_item(
+                                named_batch_id,
+                                payment["named_batch_item_id"],
+                                status="sent",
+                                provider_message_id=result.message_id,
+                            )
+                        except sqlite3.Error as save_error:
+                            error_notes.append(
+                                f"{payment['full_name']}: SMS accepted, but its "
+                                f"result could not be saved: {save_error}"
+                            )
                     sent_count += 1
-                    sent_payment_ids.append(payment_id)
+                    if named_batch_id is None:
+                        sent_payment_ids.append(payment_id)
                 finally:
                     if mode == "receipt":
                         self._sending_ids.discard(payment_id)
